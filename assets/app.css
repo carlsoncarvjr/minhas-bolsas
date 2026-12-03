@@ -358,3 +358,17 @@ details.opcoes summary { color: var(--marca); font-weight: 700; cursor: pointer;
 .conf summary { color: var(--marca); font-weight: 700; cursor: pointer; font-size: 15px; padding: 4px 0; }
 .conf details[open] summary { margin-bottom: 10px; }
 .conf .campo { margin-bottom: 10px; }
+
+/* ---------- pagamento e cobrança ---------- */
+[hidden] { display: none !important; }
+.escolha.tres { grid-template-columns: 1fr 1fr 1fr; }
+.escolha.tres span { height: 100%; display: grid; place-items: center; padding: 10px 6px; line-height: 1.2; }
+.tag.atrasado { background: var(--vermelho-claro); color: var(--vermelho); }
+.cobrar { background: var(--cartao); border: 2px solid var(--vermelho); border-radius: var(--raio); padding: 14px; margin: 4px 0 16px; }
+.cobrar h2 { display: flex; align-items: center; gap: 8px; font-size: 20px; color: var(--vermelho); }
+.cobrar h2 svg { width: 24px; height: 24px; }
+.cobrar-linha { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding-top: 12px; }
+.cobrar-linha .nome { flex: 1; text-align: left; font-size: 17px; color: var(--tinta); }
+.cobrar-linha .btn { padding: 12px 16px; }
+.ligar-push { width: 100%; margin-bottom: 12px; }
+.item .t2 .tag { vertical-align: middle; }

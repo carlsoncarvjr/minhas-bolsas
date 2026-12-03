@@ -1,21 +1,25 @@
 # Minhas Bolsas
 
-Portal simples para controlar a venda de bolsas: foto, quanto pagou, por quanto vende, estoque, vendas, fiado e clientes.
+Portal simples para controlar a venda de bolsas em **comodato**: foto, preço, estoque, vendas, comissão, quem deve, quando vai pagar e lembrete de cobrança.
 Site estático (HTML, CSS e JS puros, sem build), no mesmo esquema do catálogo B13: GitHub Pages + Firebase no plano gratuito.
 
 ## O que tem
 Feito para quem é leiga em celular: letra grande, uma coisa por tela, quase nada para digitar.
 
-- **Início**: uma frase com o resumo do mês ("Este mês você vendeu R$ 615 e lucrou R$ 343. Você tem 12 bolsas em casa."), dois botões grandes **Vendi** e **Comprei**, quem está devendo e as últimas vendas.
-- **Vendi**: toca na foto da bolsa e em Salvar. Preço já vem preenchido; cliente é opcional (sugere as já cadastradas, cria a nova sozinho); "já pagou" ou "vai pagar depois". Data e anotação ficam escondidas em "Outra data ou anotação".
-- **Comprei**: "Uma bolsa nova" abre o cadastro passo a passo (foto, quanto pagou, por quanto vende, quantas, nome opcional: sem nome vira "Bolsa 7"), ou toca numa bolsa que já tem para somar mais unidades.
+- **Início**: uma frase com o resumo do mês ("Este mês você vendeu R$ 615 e a sua parte (30%) é R$ 184,50. Você tem 12 bolsas em casa."), dois botões grandes **Vendi** e **Chegou bolsa**, o quadro **Hora de cobrar** (quem combinou de pagar hoje ou está atrasada), quem está devendo e as últimas vendas.
+- **Vendi**: toca na foto da bolsa e em Salvar. Preço já vem preenchido; cliente é opcional (sugere as já cadastradas, cria a nova sozinho); "Pagou tudo", "Pagou uma parte" ou "Vai pagar depois", com a forma (Pix, dinheiro, crédito, débito), quanto já deu, o dia combinado e quanto vai dar nesse dia. Data e anotação ficam escondidas em "Outra data ou anotação".
+- **Chegou bolsa**: "Uma bolsa nova" abre o cadastro passo a passo (foto, por quanto vende, quantas, nome opcional: sem nome vira "Bolsa 7"), ou toca numa bolsa que já tem para somar mais unidades.
 - **Falar** e **Foto do caderno**: ela fala "vendi a caramelo pra Ana por 150, ela paga depois" ou fotografa a página do caderno. A IA entende e mostra uma tela de conferência (com a foto da bolsa quando ela já está cadastrada) para corrigir ou desmarcar antes de lançar. Precisa do servidor em `servidor/` (passo a passo em `servidor/LEIA-ME.md`); sem ele, em demonstração, a leitura é simulada.
 - **Desfazer**: depois de qualquer gravação aparece por 10 segundos uma barra com o botão Desfazer.
-- **Bolsas**: galeria com foto e quantidade. Cada bolsa tem Vender, Comprei mais, Saída (presente, defeito, devolução), Enviar foto (abre o compartilhar do celular, ex.: WhatsApp) e Editar.
-- **Clientes**: quanto cada uma já comprou e deve, botão de cobrar no WhatsApp com a mensagem pronta e "Recebi tudo".
+- **Bolsas**: galeria com foto e quantidade. Cada bolsa tem Vender, Chegou mais, Saída (devolução, defeito, presente), Enviar foto (abre o compartilhar do celular, ex.: WhatsApp) e Editar.
+- **Clientes**: quanto cada uma já comprou e deve, botão de cobrar no WhatsApp com a mensagem pronta (sem número cadastrado, ela escolhe a pessoa) e "Recebi um pagamento".
 - **Mais** (a parte "do filho"): números por período (este mês, mês passado, ano, tudo), mais vendidas, histórico completo com filtro e planilha para Excel.
 
-Como o lucro é calculado: preço da venda menos o custo da bolsa **no dia da venda**. Se ela comprar a mesma bolsa mais cara depois, o lucro das vendas antigas não muda. Saídas sem venda (presente, defeito) não entram no lucro, só tiram do estoque.
+Comissão: ela não compra as bolsas. Recebe uma porcentagem da venda (`COMISSAO` em `assets/config.js`, hoje 30%), gravada em cada venda nova; se a porcentagem mudar, as vendas já gravadas com ela não mudam. O campo `custo` ficou no banco, mas não entra em nenhuma conta.
+
+Lembrete de cobrança: todo dia às 9h o servidor lê as vendas com data combinada e manda notificação para os aparelhos que tocaram em **Ligar lembretes de cobrança** (no dia, e de novo 3 e 7 dias depois se não pagou). No iPhone só funciona abrindo pelo ícone da tela de início. O `manifest.webmanifest` não tem `start_url` de propósito, para o ícone abrir o link com o código.
+
+Ao mudar arquivos de `assets/`, aumentar o `?v=` no `index.html` e nos `import`.
 
 ## Acesso: link com código, sem login
 Não tem senha. O portal abre pelo link `https://carlsoncarvjr.github.io/minhas-bolsas/?c=CÓDIGO`.
@@ -36,7 +40,7 @@ Para testar no Mac: `python3 -m http.server 8010` nesta pasta, abrir http://loca
 Tudo dentro de `lojas/{código}/`:
 - `bolsas/{id}`: nome, custo, preco, qtd, obs, mini (miniatura da foto), criada
 - `fotos/{id}`: foto grande (mesmo id da bolsa), só carregada quando abre a bolsa
-- `movimentos/{id}`: tipo (`entrada`, `venda`, `saida`), bolsa, quantidade, custo e preço do dia, cliente, pago, data, anotação
+- `movimentos/{id}`: tipo (`entrada`, `venda`, `saida`), bolsa, quantidade, custo e preço do dia, cliente, data, anotação, `comissao`, `pago`, `pagamentos` [{valor, forma, data}], `vence` (dia combinado) e `proximo` (quanto vai dar nesse dia; vazio = tudo)
 - `clientes/{id}`: nome, whats, obs
 
 Sem internet, o Firebase guarda o que ela lançar no aparelho e envia quando a conexão voltar.

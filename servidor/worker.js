@@ -3,6 +3,8 @@
 //   POST /interpretar  recebe a foto de uma página do caderno ou a frase falada ("vendi a caramelo pra Ana por 150")
 //                      e devolve uma lista de lançamentos para conferir na tela. Nada é gravado aqui:
 //                      quem grava é o próprio portal, depois do "Lançar". Cada chamada soma o gasto do dia.
+//   POST /lembrete/... liga o aviso no celular (chave, ligar, teste).
+//   Todo dia às 9h (cron) lê as vendas no Firestore e avisa quem ela combinou de cobrar.
 //   GET  /gasto        quanto a IA gastou por dia (para a página gasto.html). Só com o código do gasto.
 //
 // Variáveis (wrangler.toml e `wrangler secret put`). Passo a passo em servidor/LEIA-ME.md.
@@ -12,12 +14,17 @@
 //   LIMITE_MES_USD     teto de gasto por mês em dólar; passou, a IA para até o mês virar (padrão 10)
 //   SITE_URL           endereço do portal, ex.: https://carlsoncarvjr.github.io (sem barra no fim)
 //   MODELO             opcional; padrão claude-opus-5-5
-//   USO                (KV) onde fica o gasto de cada dia
+//   VAPID_JWK          chave que assina os avisos no celular (secreto, gerada uma vez)
+//   PROJETO            projeto do Firebase
+//   USO                (KV) também guarda os aparelhos que recebem aviso (push:...); onde fica o gasto de cada dia
 
 const MODELO_PADRAO = 'claude-opus-5-5';
 const API = 'https://api.anthropic.com/v1/messages';
 
 export default {
+  async scheduled(ev, env, ctx) {
+    ctx.waitUntil(lembrar(env));
+  },
   async fetch(req, env) {
     const url = new URL(req.url);
     const cors = corsHeaders(req, env);
@@ -28,11 +35,12 @@ export default {
         if (!env.GASTO_CODIGO || !igual(req.headers.get('X-Codigo'), env.GASTO_CODIGO)) throw falha('Link do gasto inválido.', 403);
         return json(await relatorio(env), 200, cors);
       }
-      if (req.method !== 'POST' || url.pathname !== '/interpretar') return json({ erro: 'Caminho não encontrado' }, 404, cors);
+      const lembrete = { '/lembrete/chave': chaveLembrete, '/lembrete/ligar': ligarLembrete, '/lembrete/teste': testarLembrete }[url.pathname];
+      if (req.method !== 'POST' || (url.pathname !== '/interpretar' && !lembrete)) return json({ erro: 'Caminho não encontrado' }, 404, cors);
       if (!env.CODIGO || !igual(req.headers.get('X-Codigo'), env.CODIGO)) throw falha('Link inválido. Abra o portal pelo link que você recebeu.', 403);
       const b = await req.json().catch(() => null);
       if (!b) throw falha('Pedido inválido');
-      return json(await interpretar(env, b), 200, cors);
+      return json(await (lembrete || interpretar)(env, b), 200, cors);
     } catch (e) {
       if (!e.publico) console.error(e);
       return json({ erro: e.publico ? e.message : 'Não consegui entender agora. Tente de novo em instantes.' }, e.status || 500, cors);
@@ -53,7 +61,7 @@ const ESQUEMA = {
       items: {
         type: 'object',
         additionalProperties: false,
-        required: ['tipo', 'bolsaId', 'bolsaNome', 'qtd', 'valor', 'precoVenda', 'clienteId', 'clienteNome', 'pago', 'data', 'texto', 'duvida'],
+        required: ['tipo', 'bolsaId', 'bolsaNome', 'qtd', 'valor', 'precoVenda', 'clienteId', 'clienteNome', 'pago', 'recebido', 'forma', 'vence', 'proximo', 'data', 'texto', 'duvida'],
         properties: {
           tipo: { type: 'string', enum: ['venda', 'entrada', 'saida', 'pagamento'] },
           bolsaId: NULO('string'),
@@ -64,6 +72,10 @@ const ESQUEMA = {
           clienteId: NULO('string'),
           clienteNome: NULO('string'),
           pago: { type: 'boolean' },
+          recebido: NULO('number'),
+          forma: { anyOf: [{ type: 'string', enum: ['Pix', 'Dinheiro', 'Crédito', 'Débito'] }, { type: 'null' }] },
+          vence: NULO('string'),
+          proximo: NULO('number'),
           data: NULO('string'),
           texto: { type: 'string' },
           duvida: NULO('string')
@@ -73,13 +85,14 @@ const ESQUEMA = {
   }
 };
 
-const INSTRUCOES = `Você ajuda uma revendedora de bolsas no Brasil, que não tem costume com tecnologia, a lançar o que ela vendeu e comprou.
+const INSTRUCOES = `Você ajuda uma revendedora de bolsas no Brasil, que não tem costume com tecnologia, a lançar o que ela vendeu e recebeu.
+Ela trabalha em comodato: as bolsas são da fornecedora, ela NÃO compra nem paga por elas, e ganha uma comissão sobre cada venda. Não existe custo.
 Você recebe a frase que ela falou ou a foto de uma página do caderno dela, escrita à mão, e devolve a lista de lançamentos.
 
 Tipos:
 - "venda": ela vendeu. "valor" = preço de UMA bolsa (se ela disse o total de várias, divida pela quantidade).
-- "entrada": ela comprou bolsas para revender. "valor" = quanto pagou em UMA. "precoVenda" = por quanto pretende vender, se aparecer.
-- "saida": a bolsa saiu sem venda (deu de presente, estragou, devolveu, ficou para ela). "valor" = null.
+- "entrada": chegaram bolsas para ela vender (mesmo que ela diga "comprei", "peguei" ou "recebi bolsa"). "valor" = null. "precoVenda" = por quanto vai vender UMA, se aparecer.
+- "saida": a bolsa saiu sem venda (devolveu à fornecedora, estragou, deu de presente, ficou para ela). "valor" = null.
 - "pagamento": uma cliente pagou o que devia. "valor" = quanto pagou (null se pagou tudo). "bolsaId" e "bolsaNome" = null, "qtd" = 1.
 
 Bolsas e clientes:
@@ -88,7 +101,12 @@ Bolsas e clientes:
 - Mesma regra para "clienteId" e "clienteNome". Sem nome de cliente, os dois null.
 
 Pagamento da venda:
-- "pago" = false quando ela disser fiado, vai pagar, deve, depois, a receber, pendente, parcelado sem dizer que recebeu. Senão true.
+- "pago" = true só se a cliente já pagou tudo. É false quando ela disser fiado, vai pagar, deve, depois, a receber, pendente, deu uma parte. Se não falar de pagamento, true.
+- "recebido" = quanto a cliente já deu no total, quando deu só uma parte (ex.: "deu 200 e o resto dia 10" → pago=false, recebido=200). Senão null.
+- "forma" = Pix, Dinheiro, Crédito ou Débito, do que já foi pago, se ela disser. "Cartão" sem dizer qual = Crédito. Senão null.
+- "vence" = dia combinado para pagar o que falta, AAAA-MM-DD, sempre de hoje em diante ("dia 10" = próximo dia 10; "sexta" = próxima sexta; "semana que vem" = daqui a 7 dias). Sem dia combinado, null. No caderno, use a data escrita mesmo que já tenha passado.
+- "proximo" = quanto ela vai dar nesse dia, se for só uma parte do que falta. Se for tudo que falta ou ela não disser, null.
+- Em "pagamento", "forma", "vence" e "proximo" seguem a mesma regra. Nos outros tipos: recebido, forma, vence e proximo = null.
 
 Datas e números:
 - "data" no formato AAAA-MM-DD. Datas escritas como 12/11 ou 12/11/25 são dia/mês/ano. Sem data, null.
@@ -96,9 +114,9 @@ Datas e números:
 - "qtd" é a quantidade (1 se não disser).
 
 Caderno:
-- Leia linha por linha. Cada linha que for uma compra, venda, saída ou pagamento vira um item. Ignore rabiscos, somas e totais.
+- Leia linha por linha. Cada linha que for uma chegada, venda, saída ou pagamento vira um item. Ignore rabiscos, somas e totais.
 - "texto" = a linha original como está escrita (ou a frase falada), para ela conferir.
-- Se uma linha tiver só nome e dois valores (ex.: "bolsa preta 60 / 120"), é uma compra: o menor é o custo e o maior o preço de venda; explique em "duvida".
+- Se uma linha tiver só nome e dois valores (ex.: "bolsa preta 60 / 120"), não adivinhe: trate como venda pelo maior valor, com o menor em "recebido" e pago=false, e explique em "duvida".
 - Quando não tiver certeza de algo (letra difícil, valor que pode ser outro, bolsa que pode ser outra), preencha "duvida" com uma frase curta e simples. Senão null.
 - Nunca invente lançamento que não está escrito ou falado.
 
@@ -109,7 +127,7 @@ async function interpretar(env, b) {
   const tipo = b.tipo === 'caderno' ? 'caderno' : 'voz';
   const limite = Number(env.LIMITE_MES_USD) || 10;
   if ((await gastoDoMes(env)) >= limite)
-    throw falha('O limite de uso da IA deste mês acabou. Lance pelos botões Vendi e Comprei, ou fale com o Carlson.', 429);
+    throw falha('O limite de uso da IA deste mês acabou. Lance pelos botões Vendi e Chegou bolsa, ou fale com o Carlson.', 429);
   const conteudo = [];
   if (tipo === 'caderno') {
     const m = String(b.imagem || '').match(/^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/);
@@ -122,9 +140,9 @@ async function interpretar(env, b) {
     if (t.length > 2000) throw falha('Fala muito longa. Diga uma coisa de cada vez.');
   }
   const bolsas = (Array.isArray(b.bolsas) ? b.bolsas : []).slice(0, 400)
-    .map((x) => `- id=${limpa(x.id, 40)} | ${limpa(x.nome, 80)} | paguei ${num(x.custo)} | vendo ${num(x.preco)} | em casa ${num(x.qtd)}`).join('\n') || '(nenhuma)';
+    .map((x) => `- id=${limpa(x.id, 40)} | ${limpa(x.nome, 80)} | vendo ${num(x.preco)} | em casa ${num(x.qtd)}`).join('\n') || '(nenhuma)';
   const clientes = (Array.isArray(b.clientes) ? b.clientes : []).slice(0, 400)
-    .map((x) => `- id=${limpa(x.id, 40)} | ${limpa(x.nome, 60)}`).join('\n') || '(nenhuma)';
+    .map((x) => `- id=${limpa(x.id, 40)} | ${limpa(x.nome, 60)} | deve ${num(x.deve)}`).join('\n') || '(nenhuma)';
   const hoje = /^\d{4}-\d{2}-\d{2}$/.test(b.hoje || '') ? b.hoje : new Date().toISOString().slice(0, 10);
   conteudo.push({
     type: 'text',
@@ -181,10 +199,122 @@ function limpaItem(i) {
     clienteId: i.clienteId ? limpa(i.clienteId, 40) : null,
     clienteNome: i.clienteNome ? limpa(i.clienteNome, 60) : null,
     pago: i.pago !== false,
+    recebido: i.pago === false ? n(i.recebido) : null,
+    forma: ['Pix', 'Dinheiro', 'Crédito', 'Débito'].includes(i.forma) ? i.forma : null,
+    vence: /^\d{4}-\d{2}-\d{2}$/.test(i.vence || '') ? i.vence : null,
+    proximo: n(i.proximo),
     data: /^\d{4}-\d{2}-\d{2}$/.test(i.data || '') ? i.data : null,
     texto: limpa(i.texto, 200),
     duvida: i.duvida ? limpa(i.duvida, 200) : null
   };
+}
+
+/* ---------------- lembrete de cobrança ---------------- */
+const b64u = (b) => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const deB64u = (s) => Uint8Array.from(atob(String(s).replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+const txt8 = (s) => new TextEncoder().encode(s);
+const junta = (...p) => { const r = new Uint8Array(p.reduce((t, x) => t + x.length, 0)); let i = 0; for (const x of p) { r.set(x, i); i += x.length; } return r; };
+const reais = (n) => 'R$ ' + n.toFixed(2).replace('.', ',').replace(/\B(?=(\d{3})+,)/g, '.');
+
+function vapid(env) {
+  if (!env.VAPID_JWK) throw falha('Os lembretes ainda não foram ligados no servidor.', 503);
+  const jwk = JSON.parse(env.VAPID_JWK);
+  return { jwk, publica: b64u(junta(new Uint8Array([4]), deB64u(jwk.x), deB64u(jwk.y))) };
+}
+const chaveLembrete = async (env) => ({ chave: vapid(env).publica });
+
+// Só aceita os serviços de aviso dos navegadores.
+function aparelho(b) {
+  let host = '';
+  try { const u = new URL(b.endpoint); if (u.protocol === 'https:') host = u.hostname; } catch {}
+  if (!/(^|\.)(googleapis\.com|push\.apple\.com|push\.services\.mozilla\.com|notify\.windows\.com)$/.test(host) || !b.keys?.p256dh || !b.keys?.auth) throw falha('Aparelho inválido.');
+  return { endpoint: b.endpoint, keys: { p256dh: b.keys.p256dh, auth: b.keys.auth } };
+}
+async function ligarLembrete(env, b) {
+  const a = aparelho(b);
+  const id = b64u(await crypto.subtle.digest('SHA-256', txt8(a.endpoint)));
+  const novo = JSON.stringify(a);
+  if ((await env.USO.get('push:' + id)) !== novo) await env.USO.put('push:' + id, novo);
+  return { ok: true };
+}
+async function testarLembrete(env, b) {
+  const st = await avisar(env, aparelho(b), { titulo: 'Lembrete funcionando', texto: 'É assim que vou lembrar você de cobrar.' });
+  if (st >= 400) throw falha('O celular recusou o aviso (' + st + ').', 502);
+  return { ok: true };
+}
+
+// Web Push (RFC 8291 e 8292): conteúdo cifrado para o aparelho e assinado com a chave VAPID.
+async function avisar(env, a, dados) {
+  const { jwk, publica } = vapid(env);
+  const ua = deB64u(a.keys.p256dh);
+  const par = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+  const as = new Uint8Array(await crypto.subtle.exportKey('raw', par.publicKey));
+  const uaKey = await crypto.subtle.importKey('raw', ua, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+  const segredo = await crypto.subtle.deriveBits({ name: 'ECDH', public: uaKey }, par.privateKey, 256);
+  const hkdf = async (ikm, salt, info, n) => new Uint8Array(await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt, info }, await crypto.subtle.importKey('raw', ikm, 'HKDF', false, ['deriveBits']), n * 8));
+  const ikm = await hkdf(segredo, deB64u(a.keys.auth), junta(txt8('WebPush: info\0'), ua, as), 32);
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const cek = await crypto.subtle.importKey('raw', await hkdf(ikm, salt, txt8('Content-Encoding: aes128gcm\0'), 16), 'AES-GCM', false, ['encrypt']);
+  const nonce = await hkdf(ikm, salt, txt8('Content-Encoding: nonce\0'), 12);
+  const cifrado = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce }, cek, junta(txt8(JSON.stringify(dados)), new Uint8Array([2]))));
+  const corpo = junta(salt, new Uint8Array([0, 0, 16, 0, 65]), as, cifrado);
+
+  const parte = (o) => b64u(txt8(JSON.stringify(o)));
+  const jwt = parte({ typ: 'JWT', alg: 'ES256' }) + '.' + parte({ aud: new URL(a.endpoint).origin, exp: Math.floor(Date.now() / 1000) + 12 * 3600, sub: env.SITE_URL });
+  const chave = await crypto.subtle.importKey('jwk', { kty: 'EC', crv: 'P-256', x: jwk.x, y: jwk.y, d: jwk.d }, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
+  const ass = b64u(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, chave, txt8(jwt)));
+  const r = await fetch(a.endpoint, {
+    method: 'POST', body: corpo,
+    headers: { Authorization: `vapid t=${jwt}.${ass}, k=${publica}`, 'Content-Encoding': 'aes128gcm', 'Content-Type': 'application/octet-stream', TTL: '43200', Urgency: 'high' }
+  });
+  if (!r.ok) console.error('aviso', r.status, await r.text().catch(() => ''));
+  return r.status;
+}
+
+async function vendasEmAberto(env) {
+  const base = `https://firestore.googleapis.com/v1/projects/${env.PROJETO}/databases/(default)/documents/lojas/${env.CODIGO}/movimentos?pageSize=300`
+    + ['tipo', 'preco', 'qtd', 'pago', 'pagamentos', 'vence', 'proximo', 'clienteNome'].map((c) => '&mask.fieldPaths=' + c).join('');
+  const val = (v) => (!v ? undefined : v.arrayValue ? (v.arrayValue.values || []).map(val) : v.mapValue ? campos(v.mapValue.fields) : 'integerValue' in v ? Number(v.integerValue) : 'nullValue' in v ? null : Object.values(v)[0]);
+  const campos = (f) => Object.fromEntries(Object.entries(f || {}).map(([k, v]) => [k, val(v)]));
+  const todas = [];
+  let pag = '';
+  do {
+    const r = await fetch(base + (pag && '&pageToken=' + encodeURIComponent(pag)));
+    if (!r.ok) throw new Error('Firestore ' + r.status);
+    const d = await r.json();
+    todas.push(...(d.documents || []).map((x) => campos(x.fields)));
+    pag = d.nextPageToken || '';
+  } while (pag);
+  return todas.filter((m) => m.tipo === 'venda' && !m.pago && m.vence);
+}
+
+// Avisa no dia combinado e de novo 3 e 7 dias depois, se ainda não pagou.
+async function lembrar(env) {
+  const hoje = diaBR();
+  const atraso = (d) => Math.round((Date.parse(hoje) - Date.parse(d)) / 864e5);
+  const pessoas = {};
+  for (const m of await vendasEmAberto(env)) {
+    const dias = atraso(m.vence);
+    if (![0, 3, 7].includes(dias)) continue;
+    const falta = m.preco * m.qtd - (m.pagamentos || []).reduce((t, x) => t + (x.valor || 0), 0);
+    if (falta <= 0.009) continue;
+    const k = m.clienteNome || 'Cliente';
+    pessoas[k] = pessoas[k] || { valor: 0, dias };
+    pessoas[k].valor += m.proximo ? Math.min(m.proximo, falta) : falta;
+    pessoas[k].dias = Math.max(pessoas[k].dias, dias);
+  }
+  const lista = Object.entries(pessoas);
+  if (!lista.length) return 0;
+  const dados = {
+    titulo: lista.length === 1 ? `Hora de cobrar ${lista[0][0]}` : `Hora de cobrar ${lista.length} clientes`,
+    texto: lista.slice(0, 8).map(([n, p]) => `${n}: ${reais(p.valor)}${p.dias ? ` (${p.dias} dias de atraso)` : ''}`).join('\n')
+  };
+  const { keys } = await env.USO.list({ prefix: 'push:' });
+  for (const k of keys) {
+    const st = await avisar(env, JSON.parse(await env.USO.get(k.name)), dados).catch((e) => console.error('aviso', e));
+    if (st === 404 || st === 410) await env.USO.delete(k.name);
+  }
+  return lista.length;
 }
 
 /* ---------------- gasto ---------------- */

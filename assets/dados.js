@@ -11,7 +11,7 @@
 //
 // bolsas, movimentos e clientes ficam todos em memória (cache) depois do carregamento.
 // As fotos grandes só são lidas quando alguém abre a bolsa.
-import { FB_CFG, FB_HOSTS } from './config.js';
+import { FB_CFG, FB_HOSTS } from './config.js?v=3';
 
 // O código vem no link (?c=...) e fica guardado no aparelho para as próximas vezes.
 function lerCodigo() {
@@ -51,7 +51,7 @@ export async function abrir() {
 
 /* ---------------- modo demonstração ---------------- */
 function demoApi() {
-  const KEY = 'bolsas-demo-v1';
+  const KEY = 'bolsas-demo-v2';
   let s;
   try { s = JSON.parse(localStorage.getItem(KEY)); } catch { s = null; }
   if (!s) s = exemplo();
@@ -180,6 +180,7 @@ function exemplo() {
       mov({
         tipo: 'venda', bolsaId: id, nome, qtd: 1, custo, preco: k === 1 ? preco - 10 : preco,
         clienteId: 'c' + c, clienteNome: C[c][0], pago: !(i === 0 && k === 1),
+        ...(i === 0 && k === 1 ? { pagamentos: [{ valor: 79, forma: 'Pix', data: agora - 10 * dia }], vence: new Date(agora).toISOString().slice(0, 10), proximo: 50 } : {}),
         data: agora - (40 - i * 6 - k * 3) * dia, obs: ''
       });
     }

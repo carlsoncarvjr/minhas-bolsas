@@ -1,5 +1,5 @@
-import { abrir, modo, novoId, codigo } from './dados.js';
-import { NOME, SERVIDOR_URL } from './config.js';
+import { abrir, modo, novoId, codigo } from './dados.js?v=3';
+import { NOME, SERVIDOR_URL, COMISSAO } from './config.js?v=3';
 
 let api;
 let D; // { bolsas, movimentos, clientes } em memória
@@ -38,6 +38,7 @@ const I = {
   ajustes: ic('<path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/>'),
   enviar: ic('<path d="M12 3v12M7 8l5-5 5 5M5 14v5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-5"/>'),
   cifrao: ic('<circle cx="12" cy="12" r="9"/><path d="M15 9.2c-.6-.9-1.7-1.4-3-1.4-1.7 0-3 .9-3 2.2 0 3 6 1.6 6 4.6 0 1.3-1.3 2.3-3 2.3-1.4 0-2.6-.6-3.2-1.6M12 6v1.8M12 16.9v1.6"/>'),
+  sino: ic('<path d="M6 16V11a6 6 0 0 1 12 0v5l2 2H4z"/><path d="M10 21h4"/>'),
   mic: ic('<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>'),
   caderno: ic('<path d="M6 3h11a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H6z"/><path d="M6 3v18M4 7h4M4 12h4M4 17h4M11 8h4"/>'),
   camera: ic('<path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/>')
@@ -56,9 +57,43 @@ function toast(msg, erro = false) {
 const bolsas = () => Object.values(D.bolsas).sort((a, b) => a.nome.localeCompare(b.nome, 'pt-BR'));
 const movs = () => Object.values(D.movimentos).sort((a, b) => b.data - a.data);
 const clientes = () => Object.values(D.clientes).sort((a, b) => a.nome.localeCompare(b.nome, 'pt-BR'));
-const valor = (m) => (m.tipo === 'venda' ? m.preco * m.qtd : m.custo * m.qtd);
-const lucroDe = (m) => (m.preco - (m.custo || 0)) * m.qtd;
-const fiados = () => movs().filter((m) => m.tipo === 'venda' && !m.pago);
+// Comodato: ela não compra as bolsas, recebe uma comissão sobre a venda.
+// A porcentagem fica gravada em cada venda; as antigas usam a do config.
+const cent = (n) => Math.round((Number(n) || 0) * 100) / 100;
+const pct = Math.round(COMISSAO * 100);
+const totalDe = (m) => cent(m.preco * m.qtd);
+const comissaoDe = (m) => cent(totalDe(m) * (m.comissao ?? COMISSAO));
+// Pagamento da venda: pago (tudo certo) ou pagamentos [{ valor, forma, data }] + vence (dia combinado) + proximo (quanto vai dar nesse dia; null = tudo que falta)
+const recebidoDe = (m) => (m.pago ? totalDe(m) : cent((m.pagamentos || []).reduce((t, x) => t + (x.valor || 0), 0)));
+const faltaDe = (m) => (m.pago ? 0 : Math.max(0, cent(totalDe(m) - recebidoDe(m))));
+const cobrarDe = (m) => (m.vence && m.proximo ? Math.min(m.proximo, faltaDe(m)) : faltaDe(m));
+const fiados = () => movs().filter((m) => m.tipo === 'venda' && faltaDe(m) > 0);
+const FORMAS = ['Pix', 'Dinheiro', 'Crédito', 'Débito'];
+const diaMes = (iso) => `${iso.slice(8, 10)}/${iso.slice(5, 7)}`;
+function selo(iso) {
+  if (!iso) return '<span class="tag saida">sem data</span>';
+  if (iso < hoje()) return `<span class="tag atrasado">atrasado desde ${diaMes(iso)}</span>`;
+  if (iso === hoje()) return '<span class="tag atrasado">cobrar hoje</span>';
+  return `<span class="tag fiado">paga dia ${diaMes(iso)}</span>`;
+}
+
+// Quem deve, somado por cliente, com a data de cobrança mais próxima na frente.
+function cobrancas() {
+  const g = {};
+  for (const m of fiados()) {
+    const k = m.clienteId || m.clienteNome || m.id;
+    g[k] = g[k] || { nome: m.clienteNome || 'Sem nome', id: m.clienteId, mov: m.id, falta: 0, agora: 0, vence: '' };
+    g[k].falta = cent(g[k].falta + faltaDe(m));
+    if (m.vence && m.vence <= hoje()) g[k].agora = cent(g[k].agora + cobrarDe(m));
+    if (m.vence && (!g[k].vence || m.vence < g[k].vence)) g[k].vence = m.vence;
+  }
+  return Object.values(g).sort((a, b) => (a.vence || '9').localeCompare(b.vence || '9') || b.falta - a.falta);
+}
+// Sem número cadastrado, o WhatsApp abre para ela escolher a pessoa.
+function linkCobranca(nome, whats, quanto) {
+  const txt = `Oi, ${nome === 'Sem nome' ? 'tudo bem' : nome.split(' ').slice(0, /^(dona|tia|dra|dr)\b/i.test(nome) ? 2 : 1).join(' ') + '! Tudo bem'}? Passando para lembrar do valor de ${brl(quanto)} da bolsa. Obrigada!`;
+  return `${zap(whats) || 'https://wa.me/'}?text=${encodeURIComponent(txt)}`;
+}
 
 function intervalo(p) {
   const d = new Date();
@@ -73,22 +108,22 @@ const nomeMesPassado = () => { const d = new Date(); d.setDate(1); d.setMonth(d.
 
 function resumo(per) {
   const [ini, fim] = intervalo(per);
-  const r = { vendeu: 0, lucro: 0, pecas: 0, comprou: 0, porBolsa: {} };
+  const r = { vendeu: 0, comissao: 0, pecas: 0, porBolsa: {} };
   for (const m of Object.values(D.movimentos)) {
     if (m.data < ini || m.data >= fim) continue;
     if (m.tipo === 'venda') {
-      r.vendeu += m.preco * m.qtd;
-      r.lucro += lucroDe(m);
+      r.vendeu += totalDe(m);
+      r.comissao += comissaoDe(m);
       r.pecas += m.qtd;
       r.porBolsa[m.bolsaId] = (r.porBolsa[m.bolsaId] || 0) + m.qtd;
-    } else if (m.tipo === 'entrada') r.comprou += m.custo * m.qtd;
+    }
   }
-  r.estoque = 0; r.investido = 0; r.potencial = 0;
+  r.estoque = 0; r.potencial = 0;
   for (const b of Object.values(D.bolsas)) {
     const q = Math.max(0, b.qtd || 0);
-    r.estoque += q; r.investido += q * (b.custo || 0); r.potencial += q * (b.preco || 0);
+    r.estoque += q; r.potencial += q * (b.preco || 0);
   }
-  r.fiado = fiados().reduce((s, m) => s + m.preco * m.qtd, 0);
+  r.fiado = fiados().reduce((s, m) => s + faltaDe(m), 0);
   return r;
 }
 
@@ -96,8 +131,8 @@ function doCliente(id) {
   const lista = movs().filter((m) => m.tipo === 'venda' && m.clienteId === id);
   return {
     lista,
-    total: lista.reduce((s, m) => s + m.preco * m.qtd, 0),
-    deve: lista.filter((m) => !m.pago).reduce((s, m) => s + m.preco * m.qtd, 0)
+    total: lista.reduce((s, m) => s + totalDe(m), 0),
+    deve: cent(lista.reduce((s, m) => s + faltaDe(m), 0))
   };
 }
 
@@ -137,33 +172,30 @@ function chips(lista, atual, chave) {
 
 function telaInicio() {
   const r = resumo('mes');
-  const fi = fiados();
   const ult = movs().filter((m) => m.tipo === 'venda').slice(0, 4);
-  // quem deve, somado por cliente
-  const dev = {};
-  for (const m of fi) {
-    const k = m.clienteId || m.clienteNome || '?';
-    dev[k] = dev[k] || { nome: m.clienteNome || 'Sem nome', id: m.clienteId, total: 0 };
-    dev[k].total += m.preco * m.qtd;
-  }
-  const devendo = Object.values(dev).sort((a, b) => b.total - a.total);
+  const devendo = cobrancas();
+  const agora = devendo.filter((d) => d.agora > 0);
   let frase = r.pecas
-    ? `Este mês você vendeu <b>${brl(r.vendeu)}</b> e lucrou <b class="pos">${brl(r.lucro)}</b>.`
+    ? `Este mês você vendeu <b>${brl(r.vendeu)}</b> e a sua parte (${pct}%) é <b class="pos">${brl(r.comissao)}</b>.`
     : 'Este mês ainda não teve venda.';
   frase += ` Você tem <b>${r.estoque} ${r.estoque === 1 ? 'bolsa' : 'bolsas'}</b> em casa.`;
   return `
+    ${agora.length ? `<div class="cobrar"><h2>${I.sino} Hora de cobrar</h2>${agora.map((d) => `
+      <div class="cobrar-linha"><button class="link nome" ${d.id && D.clientes[d.id] ? `data-cliente="${d.id}"` : `data-mov="${d.mov}"`}>${esc(d.nome)}<br><b>${brl(d.agora)}</b></button>${selo(d.vence)}
+        <a class="btn verde" href="${linkCobranca(d.nome, D.clientes[d.id]?.whats, d.agora)}" target="_blank" rel="noopener">Cobrar</a></div>`).join('')}</div>` : ''}
     <p class="frase">${frase}</p>
+    <div id="aviso-push">${avisoPush()}</div>
     <div class="grandes">
       <button class="grande vendi" data-acao="vender"><span class="ico">${I.cifrao}</span>Vendi</button>
-      <button class="grande comprei" data-acao="comprei"><span class="ico">${I.bolsa}</span>Comprei</button>
+      <button class="grande comprei" data-acao="comprei"><span class="ico">${I.bolsa}</span>Chegou bolsa</button>
     </div>
     ${modo === 'demo' || SERVIDOR_URL ? `<div class="atalhos">
       <button class="atalho" data-acao="falar">${I.mic}<span>Falar</span></button>
       <button class="atalho" data-acao="caderno">${I.caderno}<span>Foto do caderno</span></button>
     </div>` : ''}
-    ${devendo.length ? `<div class="secao"><h2>Quem te deve</h2></div><div class="lista">${devendo.slice(0, 6).map((d) => `
-      <button class="item" ${d.id && D.clientes[d.id] ? `data-cliente="${d.id}"` : ''}><div class="avatar">${inicial(d.nome)}</div>
-        <div class="meio"><div class="t1">${esc(d.nome)}</div></div><div class="dir"><span class="tag fiado grande-tag">${brl(d.total)}</span></div></button>`).join('')}</div>` : ''}
+    ${devendo.length ? `<div class="secao"><h2>Quem te deve</h2></div><div class="lista">${devendo.slice(0, 10).map((d) => `
+      <button class="item" ${d.id && D.clientes[d.id] ? `data-cliente="${d.id}"` : `data-mov="${d.mov}"`}><div class="avatar">${inicial(d.nome)}</div>
+        <div class="meio"><div class="t1">${esc(d.nome)}</div><div class="t2">${selo(d.vence)}</div></div><div class="dir"><span class="tag fiado grande-tag">${brl(d.falta)}</span></div></button>`).join('')}</div>` : ''}
     ${ult.length ? `<div class="secao"><h2>Últimas vendas</h2><a href="#mais" data-acao="ver-vendas">Ver todas</a></div><div class="lista">${ult.map(itemMov).join('')}</div>` : ''}`;
 }
 
@@ -172,7 +204,7 @@ function telaMais() {
   const top = Object.entries(r.porBolsa).sort((a, b) => b[1] - a[1]).slice(0, 3);
   const nomeDe = (id) => D.bolsas[id]?.nome || Object.values(D.movimentos).find((m) => m.bolsaId === id)?.nome || 'Bolsa apagada';
   const f = UI.filtroHist;
-  const lista = movs().filter((m) => f === 'tudo' || (f === 'fiado' ? m.tipo === 'venda' && !m.pago : m.tipo === f));
+  const lista = movs().filter((m) => f === 'tudo' || (f === 'fiado' ? m.tipo === 'venda' && faltaDe(m) > 0 : m.tipo === f));
   let hist = '';
   let dia = '';
   let aberto = false;
@@ -191,18 +223,18 @@ function telaMais() {
   return `
     ${chips([['mes', 'Este mês'], ['passado', nomeMesPassado()], ['ano', 'Este ano'], ['tudo', 'Desde o começo']], UI.per, 'per')}
     <div class="numeros">
-      <div class="numero destaque"><div class="rot">Lucro</div><div class="val">${brl(r.lucro)}</div><div class="det">o que sobrou depois de pagar as bolsas vendidas</div></div>
+      <div class="numero destaque"><div class="rot">Sua comissão (${pct}%)</div><div class="val">${brl(r.comissao)}</div><div class="det">a sua parte do que foi vendido</div></div>
       <div class="numero"><div class="rot">Vendeu</div><div class="val">${brl(r.vendeu)}</div><div class="det">${r.pecas} ${r.pecas === 1 ? 'bolsa' : 'bolsas'}</div></div>
-      <div class="numero"><div class="rot">Comprou</div><div class="val">${brl(r.comprou)}</div><div class="det">gasto com mercadoria</div></div>
-      <div class="numero"><div class="rot">Tem em casa</div><div class="val">${r.estoque}</div><div class="det">${brl(r.investido)} pagos · vale ${brl(r.potencial)}</div></div>
-      <div class="numero ${r.fiado > 0 ? 'alerta' : ''}"><div class="rot">Falta receber</div><div class="val">${brl(r.fiado)}</div><div class="det">de todas as vendas fiado</div></div>
+      <div class="numero"><div class="rot">Fornecedora</div><div class="val">${brl(r.vendeu - r.comissao)}</div><div class="det">a parte dela nas vendas</div></div>
+      <div class="numero"><div class="rot">Tem em casa</div><div class="val">${r.estoque}</div><div class="det">vale ${brl(r.potencial)}</div></div>
+      <div class="numero ${r.fiado > 0 ? 'alerta' : ''}"><div class="rot">Falta receber</div><div class="val">${brl(r.fiado)}</div><div class="det">do que já foi vendido</div></div>
     </div>
     ${top.length ? `<div class="secao"><h2>Mais vendidas</h2></div><div class="lista">${top.map(([id, q]) => {
       const b = D.bolsas[id];
       return `<button class="item" ${b ? `data-bolsa="${id}"` : ''}><div class="mini" ${fundo(b?.mini)}></div><div class="meio"><div class="t1">${esc(nomeDe(id))}</div><div class="t2">${b ? (b.qtd > 0 ? b.qtd + ' em casa' : 'esgotada') : ''}</div></div><div class="dir"><div class="v">${q}</div><div class="t2 pequeno muted">vendidas</div></div></button>`;
     }).join('')}</div>` : ''}
     <div class="secao"><h2>Histórico</h2></div>
-    ${chips([['tudo', 'Tudo'], ['venda', 'Vendas'], ['entrada', 'Compras'], ['saida', 'Saídas'], ['fiado', 'Fiado']], f, 'filtroHist')}
+    ${chips([['tudo', 'Tudo'], ['venda', 'Vendas'], ['entrada', 'Chegadas'], ['saida', 'Saídas'], ['fiado', 'Falta pagar']], f, 'filtroHist')}
     ${hist}`;
 }
 
@@ -216,7 +248,7 @@ function telaBolsas() {
   return `
     <input class="busca" type="search" placeholder="Procurar bolsa" value="${esc(UI.buscaBolsas)}" data-busca="buscaBolsas">
     ${chips([['disp', `Disponíveis (${disp})`], ['esg', `Esgotadas (${todas.length - disp})`], ['todas', 'Todas']], UI.filtroBolsas, 'filtroBolsas')}
-    ${lista.length ? `<div class="grade">${lista.map(cardBolsa).join('')}</div>` : `<div class="cartao vazio">${todas.length ? 'Nenhuma bolsa aqui.' : 'Cadastre a primeira bolsa com foto, quanto pagou e por quanto vende.'}</div>`}
+    ${lista.length ? `<div class="grade">${lista.map(cardBolsa).join('')}</div>` : `<div class="cartao vazio">${todas.length ? 'Nenhuma bolsa aqui.' : 'Cadastre a primeira bolsa com foto e por quanto vende.'}</div>`}
     <button class="btn flutuante" data-acao="nova-bolsa">${I.mais} Nova bolsa</button>`;
 }
 
@@ -243,16 +275,16 @@ function telaClientes() {
     <button class="btn flutuante" data-acao="nova-cliente">${I.mais} Nova cliente</button>`;
 }
 
-const ROTULO = { venda: 'Venda', entrada: 'Compra', saida: 'Saída' };
+const ROTULO = { venda: 'Venda', entrada: 'Chegada', saida: 'Saída' };
 function itemMov(m) {
   const b = D.bolsas[m.bolsaId];
   const quem = m.tipo === 'venda' ? (m.clienteNome || 'sem nome') : m.tipo === 'saida' ? (m.obs || 'saída') : 'entrou no estoque';
   return `<button class="item" data-mov="${m.id}">
     <div class="mini" ${fundo(b?.mini)}></div>
     <div class="meio"><div class="t1">${esc(m.nome)}${m.qtd > 1 ? ` <span class="muted">×${m.qtd}</span>` : ''}</div>
-      <div class="t2"><span class="tag ${m.tipo === 'venda' && !m.pago ? 'fiado' : m.tipo}">${m.tipo === 'venda' && !m.pago ? 'Fiado' : ROTULO[m.tipo]}</span> ${esc(quem)} · ${dataCurta(m.data)}</div></div>
-    <div class="dir"><div class="v ${m.tipo === 'venda' ? 'pos' : ''}">${m.tipo === 'saida' ? '−' + m.qtd : brl(valor(m))}</div>
-      ${m.tipo === 'venda' ? `<div class="pequeno muted">lucro ${brl(lucroDe(m))}</div>` : ''}</div>
+      <div class="t2"><span class="tag ${m.tipo === 'venda' && faltaDe(m) > 0 ? 'fiado' : m.tipo}">${m.tipo === 'venda' && faltaDe(m) > 0 ? 'Falta ' + brl(faltaDe(m)) : ROTULO[m.tipo]}</span> ${esc(quem)} · ${dataCurta(m.data)}</div></div>
+    <div class="dir"><div class="v ${m.tipo === 'venda' ? 'pos' : ''}">${m.tipo === 'saida' ? '−' + m.qtd : m.tipo === 'entrada' ? '+' + m.qtd : brl(totalDe(m))}</div>
+      ${m.tipo === 'venda' ? `<div class="pequeno muted">seu ${brl(comissaoDe(m))}</div>` : ''}</div>
   </button>`;
 }
 
@@ -332,20 +364,18 @@ async function folhaBolsa(id) {
   if (!b) return;
   const hist = movs().filter((m) => m.bolsaId === id);
   const vendidas = hist.filter((m) => m.tipo === 'venda').reduce((s, m) => s + m.qtd, 0);
-  const lucroPeca = (b.preco || 0) - (b.custo || 0);
   abrirFolha(b.nome, `
     <img class="foto-grande" id="foto-grande" src="${b.mini || ''}" alt="">
     <dl class="linhas">
       <div><dt>Em casa</dt><dd>${b.qtd > 0 ? b.qtd : '<span class="neg">Esgotada</span>'}</dd></div>
-      <div><dt>Paguei (cada)</dt><dd>${brl(b.custo)}</dd></div>
       <div><dt>Vendo por</dt><dd>${brl(b.preco)}</dd></div>
-      <div><dt>Lucro por bolsa</dt><dd class="${lucroPeca >= 0 ? 'pos' : 'neg'}">${brl(lucroPeca)}</dd></div>
+      <div><dt>Minha parte (${pct}%)</dt><dd class="pos">${brl((b.preco || 0) * COMISSAO)}</dd></div>
       <div><dt>Já vendi</dt><dd>${vendidas}</dd></div>
       ${b.obs ? `<div><dt>Anotação</dt><dd style="font-weight:600;text-align:right;max-width:60%">${esc(b.obs)}</dd></div>` : ''}
     </dl>
     <button class="btn cheio verde" data-acao="vender-bolsa" data-id="${id}" ${b.qtd > 0 ? '' : 'disabled'}>Vender esta bolsa</button>
     <div class="botoes" style="margin-top:10px">
-      <button class="btn sec" data-acao="entrada" data-id="${id}">Comprei mais</button>
+      <button class="btn sec" data-acao="entrada" data-id="${id}">Chegou mais</button>
       <button class="btn claro" data-acao="saida" data-id="${id}" ${b.qtd > 0 ? '' : 'disabled'}>Saída</button>
       <button class="btn claro" data-acao="compartilhar" data-id="${id}">${I.enviar} Enviar foto</button>
       <button class="btn claro" data-acao="editar-bolsa" data-id="${id}">Editar</button>
@@ -366,11 +396,8 @@ function formBolsa(id) {
         <span class="${st.mini ? 'dica' : ''}">${st.mini ? 'Trocar foto' : `${I.camera}<br>Tirar ou escolher foto`}</span>
       </label>
       <label class="campo"><span>Nome da bolsa</span><input name="nome" required maxlength="80" placeholder="Ex.: Tote caramelo" value="${esc(b?.nome)}"></label>
-      <div class="lado">
-        ${campoDinheiro('custo', 'Paguei (cada)', b?.custo)}
-        ${campoDinheiro('preco', 'Vendo por', b?.preco)}
-      </div>
-      ${b ? '' : campoQtd('qtd', 'Quantas comprei', 1)}
+      ${campoDinheiro('preco', 'Vendo por', b?.preco)}
+      ${b ? '' : campoQtd('qtd', 'Quantas chegaram', 1)}
       <label class="campo"><span>Anotação <span class="muted">(opcional)</span></span><input name="obs" maxlength="200" placeholder="Cor, fornecedor, tamanho…" value="${esc(b?.obs)}"></label>
       <button class="btn cheio" type="submit">${b ? 'Salvar' : 'Cadastrar bolsa'}</button>
       ${b ? `<button class="btn perigo cheio" style="margin-top:10px" type="button" data-acao="apagar-bolsa" data-id="${id}">Apagar bolsa</button>` : ''}
@@ -399,19 +426,18 @@ function formBolsa(id) {
   f.addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const nome = f.nome.value.trim();
-    const custo = num(f.custo.value);
     const preco = num(f.preco.value);
     if (!nome) return toast('Coloque um nome na bolsa.', true);
-    if (Number.isNaN(custo) || Number.isNaN(preco)) return toast('Confira os valores (use só números, ex.: 89,90).', true);
+    if (Number.isNaN(preco)) return toast('Confira os valores (use só números, ex.: 89,90).', true);
     const obs = f.obs.value.trim();
     const bid = id || novoId();
     const ops = [];
     if (b) {
-      ops.push({ col: 'bolsas', id: bid, merge: true, dados: { nome, custo, preco, obs, mini: st.mini } });
+      ops.push({ col: 'bolsas', id: bid, merge: true, dados: { nome, preco, obs, mini: st.mini } });
     } else {
       const qtd = Math.max(0, parseInt(f.qtd.value, 10) || 0);
-      ops.push({ col: 'bolsas', id: bid, dados: { nome, custo, preco, obs, mini: st.mini, qtd, criada: Date.now() } });
-      if (qtd > 0) ops.push({ col: 'movimentos', id: novoId(), dados: { tipo: 'entrada', bolsaId: bid, nome, qtd, custo, preco: 0, data: Date.now(), obs: 'Cadastro' } });
+      ops.push({ col: 'bolsas', id: bid, dados: { nome, custo: 0, preco, obs, mini: st.mini, qtd, criada: Date.now() } });
+      if (qtd > 0) ops.push({ col: 'movimentos', id: novoId(), dados: { tipo: 'entrada', bolsaId: bid, nome, qtd, custo: 0, preco: 0, data: Date.now(), obs: 'Cadastro' } });
     }
     if (st.foto) ops.push({ col: 'fotos', id: bid, dados: { img: st.foto } });
     await gravar(ops, b ? 'Bolsa atualizada' : 'Bolsa cadastrada', f.querySelector('[type=submit]'));
@@ -420,8 +446,8 @@ function formBolsa(id) {
 
 // Cadastro de bolsa nova, uma pergunta por vez.
 function novaBolsa() {
-  const st = { passo: 0, foto: null, mini: '', custo: '', preco: '', qtd: 1, nome: '' };
-  const total = 5;
+  const st = { passo: 0, foto: null, mini: '', preco: '', qtd: 1, nome: '' };
+  const total = 4;
   const nomePadrao = `Bolsa ${Object.keys(D.bolsas).length + 1}`;
   const pontos = () => `<div class="pontos">${Array.from({ length: total }, (_, i) => `<i class="${i <= st.passo ? 'on' : ''}"></i>`).join('')}</div>`;
   const rodape = (rotulo = 'Continuar') => `<div class="botoes" style="margin-top:18px">
@@ -439,14 +465,11 @@ function novaBolsa() {
         <div class="botoes"><button type="button" class="btn claro" data-voltar>Cancelar</button>
         <button type="submit" class="btn">${st.mini ? 'Continuar' : 'Sem foto'}</button></div>`;
     } else if (st.passo === 1) {
-      corpo = `<p class="pergunta">Quanto você pagou em cada uma?</p>
-        <div class="dinheiro enorme"><input name="v" inputmode="decimal" autocomplete="off" placeholder="0,00" value="${esc(st.custo)}"></div>${rodape()}`;
-    } else if (st.passo === 2) {
       corpo = `<p class="pergunta">Por quanto você vai vender?</p>
         <div class="dinheiro enorme"><input name="v" inputmode="decimal" autocomplete="off" placeholder="0,00" value="${esc(st.preco)}"></div>
         <p class="dica-lucro" id="dica-lucro"></p>${rodape()}`;
-    } else if (st.passo === 3) {
-      corpo = `<p class="pergunta">Quantas você comprou?</p>
+    } else if (st.passo === 2) {
+      corpo = `<p class="pergunta">Quantas chegaram?</p>
         <div class="qtd enorme"><button type="button" data-passo="-1">−</button><input name="v" inputmode="numeric" value="${st.qtd}"><button type="button" data-passo="1">+</button></div>${rodape()}`;
     } else {
       corpo = `<p class="pergunta">Quer dar um nome? <span class="muted">(pode pular)</span></p>
@@ -475,10 +498,9 @@ function novaBolsa() {
         }
       });
     }
-    if (st.passo === 2) {
+    if (st.passo === 1) {
       const dica = () => {
-        const l = (num(v.value) || 0) - (num(st.custo) || 0);
-        $('#dica-lucro').innerHTML = v.value ? `Lucro de <b class="${l >= 0 ? 'pos' : 'neg'}">${brl(l)}</b> em cada uma` : '';
+        $('#dica-lucro').innerHTML = v.value ? `A sua parte é <b class="pos">${brl((num(v.value) || 0) * COMISSAO)}</b> em cada uma` : '';
       };
       v.addEventListener('input', dica);
       dica();
@@ -490,23 +512,22 @@ function novaBolsa() {
     });
     f.addEventListener('submit', async (ev) => {
       ev.preventDefault();
-      if (st.passo === 1 || st.passo === 2) {
+      if (st.passo === 1) {
         const n = num(v.value);
         if (!v.value.trim() || Number.isNaN(n)) return toast('Escreva o valor, ex.: 89,90', true);
-        st[st.passo === 1 ? 'custo' : 'preco'] = v.value.trim();
+        st.preco = v.value.trim();
       }
-      if (st.passo === 3) {
+      if (st.passo === 2) {
         st.qtd = parseInt(v.value, 10) || 0;
         if (st.qtd < 1) return toast('Pelo menos 1.', true);
       }
       if (st.passo < total - 1) { st.passo++; desenha(); return; }
       st.nome = v.value.trim();
       const nome = st.nome || nomePadrao;
-      const custo = num(st.custo);
       const bid = novoId();
       const ops = [
-        { col: 'bolsas', id: bid, dados: { nome, custo, preco: num(st.preco), obs: '', mini: st.mini, qtd: st.qtd, criada: Date.now() } },
-        { col: 'movimentos', id: novoId(), dados: { tipo: 'entrada', bolsaId: bid, nome, qtd: st.qtd, custo, preco: 0, data: Date.now(), obs: 'Cadastro' } }
+        { col: 'bolsas', id: bid, dados: { nome, custo: 0, preco: num(st.preco), obs: '', mini: st.mini, qtd: st.qtd, criada: Date.now() } },
+        { col: 'movimentos', id: novoId(), dados: { tipo: 'entrada', bolsaId: bid, nome, qtd: st.qtd, custo: 0, preco: 0, data: Date.now(), obs: 'Cadastro' } }
       ];
       if (st.foto) ops.push({ col: 'fotos', id: bid, dados: { img: st.foto } });
       await gravar(ops, `${nome} cadastrada`, f.querySelector('[type=submit]'));
@@ -517,7 +538,7 @@ function novaBolsa() {
 
 function formComprei() {
   const lista = bolsas();
-  abrirFolha('O que você comprou?', `
+  abrirFolha('Que bolsa chegou?', `
     <button class="btn cheio alto" data-acao="nova-bolsa">${I.camera} Uma bolsa nova</button>
     ${lista.length ? `<p class="muted" style="margin:18px 0 8px">Ou mais unidades de uma que você já tem:</p>
     <div class="escolher-bolsa">${lista.map((b) => `<button type="button" data-acao="entrada" data-id="${b.id}"><div class="img" ${fundo(b.mini)}></div><div class="n">${esc(b.nome)}</div></button>`).join('')}</div>` : ''}`);
@@ -526,7 +547,7 @@ function formComprei() {
 function apagarBolsa(id) {
   const b = D.bolsas[id];
   if (!b) return;
-  if (!confirm(`Apagar "${b.nome}"?\n\nAs vendas e compras dela continuam no histórico e no lucro.`)) return;
+  if (!confirm(`Apagar "${b.nome}"?\n\nAs vendas dela continuam no histórico e na comissão.`)) return;
   gravar([{ col: 'bolsas', id, apagar: true }, { col: 'fotos', id, apagar: true }], 'Bolsa apagada');
 }
 
@@ -569,7 +590,7 @@ function formVenda(bolsaId, clienteId) {
       <input class="busca" type="search" placeholder="Procurar bolsa" value="${esc(st.busca)}" id="busca-venda">
       <div class="escolher-bolsa">${lista.map((b) => `<button type="button" data-escolhe="${b.id}"><div class="img" ${fundo(b.mini)}></div><div class="n">${esc(b.nome)}</div></button>`).join('') || '<p class="muted">Nenhuma com esse nome.</p>'}</div>
       <p class="muted pequeno">Só aparecem as bolsas que você tem em casa.</p>` : `
-      <div class="vazio">Nenhuma bolsa disponível.<br>Cadastre ou registre uma compra primeiro.<br><br><button class="btn" data-acao="nova-bolsa">Cadastrar bolsa</button></div>`);
+      <div class="vazio">Nenhuma bolsa disponível.<br>Cadastre ou registre a chegada primeiro.<br><br><button class="btn" data-acao="nova-bolsa">Cadastrar bolsa</button></div>`);
     const busca = $('#busca-venda');
     if (busca) {
       busca.addEventListener('input', () => {
@@ -589,7 +610,7 @@ function formVenda(bolsaId, clienteId) {
     const c = clienteId ? D.clientes[clienteId] : null;
     abrirFolha('Registrar venda', `
       <form id="f-venda" autocomplete="off">
-        <div class="escolhida"><div class="mini" ${fundo(b.mini)}></div><div class="meio"><div class="t1">${esc(b.nome)}</div><div class="muted pequeno">${b.qtd} em casa · paguei ${brl(b.custo)}</div></div>
+        <div class="escolhida"><div class="mini" ${fundo(b.mini)}></div><div class="meio"><div class="t1">${esc(b.nome)}</div><div class="muted pequeno">${b.qtd} em casa</div></div>
           ${bolsaId ? '' : '<button type="button" class="link" id="trocar-bolsa">Trocar</button>'}</div>
         <div class="lado">
           ${campoQtd('qtd', 'Quantas', 1, b.qtd)}
@@ -597,14 +618,11 @@ function formVenda(bolsaId, clienteId) {
         </div>
         <label class="campo"><span>Para quem? <span class="muted">(pode deixar em branco)</span></span><input name="cliente" placeholder="Nome da cliente" value="${esc(c?.nome)}" maxlength="60"><input type="hidden" name="clienteId" value="${c?.id || ''}"></label>
         <div id="sugestoes"></div>
-        <div class="campo"><span>Pagamento</span><div class="escolha">
-          <label><input type="radio" name="pago" value="1" checked><span>Já pagou</span></label>
-          <label><input type="radio" name="pago" value="0"><span>Vai pagar depois</span></label>
-        </div></div>
+        ${blocoPag()}
         <div class="resumo-venda" id="resumo-venda"></div>
         <details class="opcoes"><summary>Outra data ou anotação</summary>
           ${campoData()}
-          <label class="campo"><span>Anotação</span><input name="obs" maxlength="200" placeholder="Pix, parcelado, entrega…"></label>
+          <label class="campo"><span>Anotação</span><input name="obs" maxlength="200" placeholder="Entrega, presente…"></label>
         </details>
         <button class="btn cheio verde" type="submit">Salvar venda</button>
       </form>`);
@@ -613,9 +631,9 @@ function formVenda(bolsaId, clienteId) {
     const atualiza = () => {
       const q = Math.max(1, parseInt(f.qtd.value, 10) || 1);
       const p = num(f.preco.value) || 0;
-      const total = q * p;
-      const lucro = total - q * (b.custo || 0);
-      $('#resumo-venda').innerHTML = `<div><span>Total</span><b>${brl(total)}</b></div><div><span>Lucro</span><b class="${lucro >= 0 ? 'pos' : 'neg'}">${brl(lucro)}</b></div>`;
+      const total = cent(q * p);
+      const falta = mostraPag(f, total);
+      $('#resumo-venda').innerHTML = `<div><span>Total</span><b>${brl(total)}</b></div>${falta > 0 ? `<div><span>Falta receber</span><b class="neg">${brl(falta)}</b></div>` : ''}<div><span>Sua parte (${pct}%)</span><b class="pos">${brl(total * COMISSAO)}</b></div>`;
     };
     f.addEventListener('input', atualiza);
     f.addEventListener('passo', atualiza);
@@ -626,12 +644,13 @@ function formVenda(bolsaId, clienteId) {
       ev.preventDefault();
       const qtd = parseInt(f.qtd.value, 10) || 0;
       const preco = num(f.preco.value);
-      const pago = f.pago.value === '1';
       const nomeC = f.cliente.value.trim();
       if (qtd < 1) return toast('Quantidade precisa ser pelo menos 1.', true);
-      if (qtd > b.qtd) return toast(`Você só tem ${b.qtd} dessa bolsa. Registre a compra primeiro.`, true);
+      if (qtd > b.qtd) return toast(`Você só tem ${b.qtd} dessa bolsa. Registre a chegada primeiro.`, true);
       if (Number.isNaN(preco)) return toast('Confira o preço (ex.: 149,90).', true);
-      if (!pago && !nomeC) return toast('Fiado precisa do nome da cliente.', true);
+      const pag = lerPag(f, cent(preco * qtd), msDe(f.data.value || hoje()));
+      if (pag.erro) return toast(pag.erro, true);
+      if (!pag.pago && !nomeC) return toast('Quem vai pagar depois precisa ter nome.', true);
       const ops = [];
       let cid = f.clienteId.value || '';
       if (nomeC && !cid) {
@@ -640,18 +659,150 @@ function formVenda(bolsaId, clienteId) {
       }
       ops.push({
         col: 'movimentos', id: novoId(), dados: {
-          tipo: 'venda', bolsaId: b.id, nome: b.nome, qtd, custo: b.custo || 0, preco,
-          clienteId: cid, clienteNome: nomeC, pago, data: msDe(f.data.value || hoje()), obs: f.obs.value.trim()
+          tipo: 'venda', bolsaId: b.id, nome: b.nome, qtd, custo: 0, preco, comissao: COMISSAO,
+          clienteId: cid, clienteNome: nomeC, ...pag, data: msDe(f.data.value || hoje()), obs: f.obs.value.trim()
         }
       });
       ops.push({ col: 'bolsas', id: b.id, soma: { qtd: -qtd } });
-      const lucro = (preco - (b.custo || 0)) * qtd;
-      await gravar(ops, `Venda salva! Lucro de ${brl(lucro)}`, f.querySelector('[type=submit]'));
+      await gravar(ops, `Venda salva! Sua parte: ${brl(preco * qtd * COMISSAO)}`, f.querySelector('[type=submit]'));
     });
   };
 
   if (st.bolsaId && D.bolsas[st.bolsaId]?.qtd > 0) formulario();
   else escolherBolsa();
+}
+
+/* ----- pagamento (usado na venda e em Corrigir pagamento) ----- */
+const opcoes = (nome, lista, atual, classe = '') => `<div class="escolha ${classe}">${lista.map(([v, t]) => `<label><input type="radio" name="${nome}" value="${esc(v)}" ${v === atual ? 'checked' : ''}><span>${esc(t)}</span></label>`).join('')}</div>`;
+const campoForma = (atual) => `<div class="campo" data-pag="forma"><span>Como pagou?</span>${opcoes('forma', FORMAS.map((x) => [x, x]), atual)}</div>`;
+const camposResto = (vence, proximo) => `<div data-pag="resto">
+    <label class="campo"><span>Que dia vai pagar o resto?</span><input type="date" name="vence" value="${vence || ''}"><small>No dia, o portal lembra você de cobrar.</small></label>
+    ${campoDinheiro('proximo', 'Quanto vai dar nesse dia?', proximo)}</div>`;
+
+function blocoPag(m) {
+  const rec = m ? recebidoDe(m) : 0;
+  const como = !m || m.pago ? 'tudo' : rec > 0 ? 'parte' : 'depois';
+  return `<div class="campo"><span>Pagamento</span>${opcoes('como', [['tudo', 'Pagou tudo'], ['parte', 'Pagou uma parte'], ['depois', 'Vai pagar depois']], como, 'tres')}</div>
+    <div data-pag="valor">${campoDinheiro('recebido', 'Quanto já deu?', como === 'parte' ? rec : null)}</div>
+    ${campoForma(m?.pagamentos?.at(-1)?.forma)}
+    ${camposResto(m?.vence, m?.proximo)}`;
+}
+
+// Mostra só os campos que fazem sentido e devolve quanto falta.
+function mostraPag(f, total) {
+  const como = f.como.value;
+  const ver = (k, sim) => { f.querySelector(`[data-pag="${k}"]`).hidden = !sim; };
+  ver('valor', como === 'parte');
+  ver('forma', como !== 'depois');
+  ver('resto', como !== 'tudo');
+  const falta = como === 'tudo' ? 0 : Math.max(0, cent(total - (como === 'parte' ? num(f.recebido.value) || 0 : 0)));
+  f.proximo.placeholder = emCampo(falta) || '0,00';
+  return falta;
+}
+
+function lerResto(f, falta) {
+  const proximo = f.proximo.value.trim() ? num(f.proximo.value) : null;
+  if (Number.isNaN(proximo)) return { erro: 'Confira quanto ela vai dar no dia.' };
+  if (proximo !== null && proximo > falta + 0.009) return { erro: `Falta só ${brl(falta)}.` };
+  return { vence: f.vence.value || '', proximo: proximo || null };
+}
+
+function lerPag(f, total, data, antes) {
+  const como = f.como.value;
+  const forma = f.forma.value || '';
+  if (como === 'tudo') return { pago: true, pagamentos: antes?.pago && antes.pagamentos && (antes.pagamentos.at(-1)?.forma || '') === forma ? antes.pagamentos : [{ valor: total, forma, data }], vence: '', proximo: null };
+  let recebido = 0;
+  if (como === 'parte') {
+    recebido = num(f.recebido.value);
+    if (!(recebido > 0)) return { erro: 'Escreva quanto ela já deu.' };
+    if (recebido >= total) return { erro: 'Esse valor paga tudo. Toque em "Pagou tudo".' };
+  }
+  const resto = lerResto(f, cent(total - recebido));
+  if (resto.erro) return resto;
+  // corrigindo só a data: mantém a lista de pagamentos que já existia
+  const igual = antes && !antes.pago && recebidoDe(antes) === recebido && (antes.pagamentos?.at(-1)?.forma || '') === forma;
+  return { pago: false, pagamentos: igual ? antes.pagamentos || [] : recebido ? [{ valor: recebido, forma, data }] : [], ...resto };
+}
+
+// Distribui um valor recebido nas vendas em aberto, da mais antiga para a mais nova. valor null = tudo.
+function receber(vendas, valor, forma, data, resto = {}) {
+  let sobra = valor == null ? Infinity : cent(valor);
+  const mudancas = [];
+  for (const m of [...vendas].filter((x) => faltaDe(x) > 0).sort((a, b) => a.data - b.data)) {
+    const parte = Math.min(sobra, faltaDe(m));
+    const pago = parte >= faltaDe(m) - 0.009;
+    const dados = {};
+    if (parte > 0.009) {
+      dados.pagamentos = [...(m.pagamentos || []), { valor: cent(parte), forma: forma || '', data }];
+      dados.pago = pago;
+      sobra = cent(sobra - parte);
+    }
+    if (pago && parte > 0.009) Object.assign(dados, { vence: '', proximo: null });
+    else if (resto.vence !== undefined) Object.assign(dados, { vence: resto.vence, proximo: null });
+    if (Object.keys(dados).length) mudancas.push({ id: m.id, dados });
+  }
+  // combinou só uma parte para o dia: marca a data nas mais antigas até cobrir esse valor
+  if (resto.vence && resto.proximo) {
+    let combinado = resto.proximo;
+    for (const x of mudancas.filter((y) => y.dados.vence)) {
+      const deve = faltaDe({ ...vendas.find((m) => m.id === x.id), ...x.dados });
+      if (combinado <= 0.009) x.dados.vence = '';
+      else if (combinado < deve) x.dados.proximo = combinado;
+      combinado = cent(combinado - deve);
+    }
+  }
+  return mudancas;
+}
+const opsDe = (mudancas) => mudancas.map((x) => ({ col: 'movimentos', id: x.id, merge: true, dados: x.dados }));
+
+// Tela "Recebi um pagamento": de uma venda ou de tudo que a cliente deve.
+function formReceber(vendas, titulo) {
+  const falta = cent(vendas.reduce((t, m) => t + faltaDe(m), 0));
+  if (!falta) return;
+  abrirFolha('Recebi um pagamento', `
+    <form id="f-receber" autocomplete="off">
+      <p class="pergunta">${esc(titulo)} deve ${brl(falta)}</p>
+      ${campoDinheiro('recebido', 'Quanto recebeu agora?', falta)}
+      ${campoForma('')}
+      ${camposResto('', null)}
+      <div class="resumo-venda" id="resumo-receber"></div>
+      <button class="btn cheio verde" type="submit">Salvar pagamento</button>
+    </form>`);
+  const f = $('#f-receber');
+  const atualiza = () => {
+    const resta = Math.max(0, cent(falta - (num(f.recebido.value) || 0)));
+    f.querySelector('[data-pag="resto"]').hidden = !resta;
+    f.proximo.placeholder = emCampo(resta);
+    $('#resumo-receber').innerHTML = `<div><span>Ainda fica devendo</span><b class="${resta ? 'neg' : 'pos'}">${resta ? brl(resta) : 'nada'}</b></div>`;
+  };
+  f.addEventListener('input', atualiza);
+  atualiza();
+  f.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const v = num(f.recebido.value);
+    if (!(v > 0)) return toast('Escreva quanto recebeu.', true);
+    if (v > falta + 0.009) return toast(`Ela deve só ${brl(falta)}.`, true);
+    const resta = cent(falta - v);
+    const resto = resta > 0 ? lerResto(f, resta) : {};
+    if (resto.erro) return toast(resto.erro, true);
+    await gravar(opsDe(receber(vendas, v, f.forma.value, Date.now(), resto)), resta > 0 ? `Recebido. Ainda falta ${brl(resta)}` : 'Tudo recebido', f.querySelector('[type=submit]'));
+  });
+}
+
+function formPagamento(id) {
+  const m = D.movimentos[id];
+  abrirFolha('Corrigir pagamento', `<form id="f-pag" autocomplete="off">
+      <p class="pergunta">${esc(m.nome)}: ${brl(totalDe(m))}</p>${blocoPag(m)}
+      <button class="btn cheio verde" type="submit">Salvar</button></form>`);
+  const f = $('#f-pag');
+  f.addEventListener('input', () => mostraPag(f, totalDe(m)));
+  mostraPag(f, totalDe(m));
+  f.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const pag = lerPag(f, totalDe(m), m.pago ? m.data : Date.now(), m);
+    if (pag.erro) return toast(pag.erro, true);
+    await gravar([{ col: 'movimentos', id, merge: true, dados: pag }], 'Pagamento corrigido', f.querySelector('[type=submit]'));
+  });
 }
 
 function ligaSugestoes(f) {
@@ -680,22 +831,21 @@ function ligaSugestoes(f) {
 /* ----- entrada e saída ----- */
 function formEntrada(id) {
   const b = D.bolsas[id];
-  abrirFolha('Comprei mais', `
+  abrirFolha('Chegou mais', `
     <form id="f-entrada" autocomplete="off">
       <div class="escolhida"><div class="mini" ${fundo(b.mini)}></div><div class="meio"><div class="t1">${esc(b.nome)}</div><div class="muted pequeno">${b.qtd} em casa agora</div></div></div>
       ${campoQtd('qtd', 'Quantas chegaram', 1)}
-      ${campoDinheiro('custo', 'Paguei em cada uma', b.custo)}
       <div class="resumo-venda" id="resumo-entrada"></div>
       <details class="opcoes"><summary>Mudar preço de venda ou data</summary>
         ${campoDinheiro('preco', 'Vendo por', b.preco)}
         ${campoData()}
       </details>
-      <button class="btn cheio" type="submit">Salvar compra</button>
+      <button class="btn cheio" type="submit">Salvar</button>
     </form>`);
   const f = $('#f-entrada');
   const atualiza = () => {
     const q = Math.max(0, parseInt(f.qtd.value, 10) || 0);
-    $('#resumo-entrada').innerHTML = `<div><span>Total gasto</span><b>${brl(q * (num(f.custo.value) || 0))}</b></div><div><span>Vai ficar com</span><b>${b.qtd + q}</b></div>`;
+    $('#resumo-entrada').innerHTML = `<div><span>Vai ficar com</span><b>${b.qtd + q}</b></div>`;
   };
   f.addEventListener('input', atualiza);
   f.addEventListener('passo', atualiza);
@@ -703,18 +853,17 @@ function formEntrada(id) {
   f.addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const qtd = parseInt(f.qtd.value, 10) || 0;
-    const custo = num(f.custo.value);
     const preco = num(f.preco.value);
     if (qtd < 1) return toast('Quantidade precisa ser pelo menos 1.', true);
-    if (Number.isNaN(custo) || Number.isNaN(preco)) return toast('Confira os valores.', true);
+    if (Number.isNaN(preco)) return toast('Confira o preço.', true);
     await gravar([
-      { col: 'movimentos', id: novoId(), dados: { tipo: 'entrada', bolsaId: id, nome: b.nome, qtd, custo, preco: 0, data: msDe(f.data.value || hoje()), obs: '' } },
-      { col: 'bolsas', id, merge: true, dados: { custo, preco }, soma: { qtd } }
+      { col: 'movimentos', id: novoId(), dados: { tipo: 'entrada', bolsaId: id, nome: b.nome, qtd, custo: 0, preco: 0, data: msDe(f.data.value || hoje()), obs: '' } },
+      { col: 'bolsas', id, merge: true, dados: { preco }, soma: { qtd } }
     ], `+${qtd} no estoque`, f.querySelector('[type=submit]'));
   });
 }
 
-const MOTIVOS = ['Dei de presente', 'Defeito ou perdi', 'Devolvi ao fornecedor', 'Fiquei para mim', 'Outro'];
+const MOTIVOS = ['Devolvi à fornecedora', 'Defeito ou perdi', 'Dei de presente', 'Fiquei para mim', 'Outro'];
 function formSaida(id) {
   const b = D.bolsas[id];
   abrirFolha('Saída sem venda', `
@@ -732,7 +881,7 @@ function formSaida(id) {
     const qtd = parseInt(f.qtd.value, 10) || 0;
     if (qtd < 1 || qtd > b.qtd) return toast(`Quantidade entre 1 e ${b.qtd}.`, true);
     await gravar([
-      { col: 'movimentos', id: novoId(), dados: { tipo: 'saida', bolsaId: id, nome: b.nome, qtd, custo: b.custo || 0, preco: 0, data: msDe(f.data.value || hoje()), obs: f.motivo.value } },
+      { col: 'movimentos', id: novoId(), dados: { tipo: 'saida', bolsaId: id, nome: b.nome, qtd, custo: 0, preco: 0, data: msDe(f.data.value || hoje()), obs: f.motivo.value } },
       { col: 'bolsas', id, soma: { qtd: -qtd } }
     ], 'Baixa registrada', f.querySelector('[type=submit]'));
   });
@@ -744,7 +893,7 @@ function folhaMov(id) {
   if (!m) return;
   const b = D.bolsas[m.bolsaId];
   const c = m.clienteId && D.clientes[m.clienteId];
-  const titulo = { venda: 'Venda', entrada: 'Compra', saida: 'Saída' }[m.tipo];
+  const titulo = { venda: 'Venda', entrada: 'Chegada', saida: 'Saída' }[m.tipo];
   abrirFolha(titulo, `
     <div class="escolhida"><div class="mini" ${fundo(b?.mini)}></div><div class="meio"><div class="t1">${esc(m.nome)}</div><div class="muted pequeno">${esc(dataLonga(m.data))}</div></div>
       ${b ? `<button class="link" data-bolsa="${b.id}">Ver bolsa</button>` : ''}</div>
@@ -752,14 +901,18 @@ function folhaMov(id) {
       <div><dt>Quantidade</dt><dd>${m.qtd}</dd></div>
       ${m.tipo === 'venda' ? `
         <div><dt>Preço (cada)</dt><dd>${brl(m.preco)}</dd></div>
-        <div><dt>Total</dt><dd>${brl(m.preco * m.qtd)}</dd></div>
-        <div><dt>Lucro</dt><dd class="${lucroDe(m) >= 0 ? 'pos' : 'neg'}">${brl(lucroDe(m))}</dd></div>
+        <div><dt>Total</dt><dd>${brl(totalDe(m))}</dd></div>
+        <div><dt>Minha parte</dt><dd class="pos">${brl(comissaoDe(m))}</dd></div>
         <div><dt>Cliente</dt><dd>${c ? `<button class="link" data-cliente="${c.id}">${esc(c.nome)}</button>` : esc(m.clienteNome || '—')}</dd></div>
-        <div><dt>Pagamento</dt><dd>${m.pago ? '<span class="pos">Pago</span>' : '<span class="tag fiado">Falta pagar</span>'}</dd></div>`
-      : `<div><dt>Custo (cada)</dt><dd>${brl(m.custo)}</dd></div><div><dt>Total</dt><dd>${brl(m.custo * m.qtd)}</dd></div>`}
+        ${(m.pagamentos || []).map((x) => `<div><dt>Pagou ${dataCurta(x.data)}</dt><dd>${brl(x.valor)}${x.forma ? ` · ${esc(x.forma)}` : ''}</dd></div>`).join('') || (m.pago ? '<div><dt>Pagamento</dt><dd class="pos">Tudo pago</dd></div>' : '')}
+        ${faltaDe(m) > 0 ? `<div><dt>Falta pagar</dt><dd class="neg">${brl(faltaDe(m))}</dd></div>
+          <div><dt>Combinado</dt><dd>${m.vence ? `${m.proximo ? brl(cobrarDe(m)) + ' · ' : ''}${selo(m.vence)}` : 'sem data'}</dd></div>` : ''}`
+      : ''}
       ${m.obs ? `<div><dt>Anotação</dt><dd style="font-weight:600;text-align:right;max-width:60%">${esc(m.obs)}</dd></div>` : ''}
     </dl>
-    ${m.tipo === 'venda' ? `<button class="btn cheio ${m.pago ? 'claro' : 'verde'}" data-acao="pago" data-id="${id}">${m.pago ? 'Marcar como não pago' : 'Recebi o pagamento'}</button>` : ''}
+    ${m.tipo === 'venda' ? `${faltaDe(m) > 0 ? `<button class="btn cheio verde" data-acao="receber" data-id="${id}">Recebi um pagamento</button>
+      <a class="btn sec cheio" style="margin-top:10px" href="${linkCobranca(m.clienteNome || 'Sem nome', c?.whats, cobrarDe(m))}" target="_blank" rel="noopener">Cobrar no WhatsApp</a>` : ''}
+      <button class="btn claro cheio" style="margin-top:10px" data-acao="corrigir-pag" data-id="${id}">${faltaDe(m) > 0 ? 'Corrigir pagamento ou data' : 'Corrigir pagamento'}</button>` : ''}
     <button class="btn perigo cheio" style="margin-top:10px" data-acao="apagar-mov" data-id="${id}">Apagar lançamento</button>
     <p class="muted pequeno">Apagar desfaz o efeito no estoque${m.tipo === 'venda' ? ' (a bolsa volta para casa)' : ''}.</p>`);
 }
@@ -779,30 +932,24 @@ function folhaCliente(id) {
   if (!c) return;
   const r = doCliente(id);
   const link = zap(c.whats);
-  const cobranca = link && r.deve > 0
-    ? `${link}?text=${encodeURIComponent(`Oi, ${c.nome.split(' ')[0]}! Tudo bem? Passando para lembrar do valor de ${brl(r.deve)} das bolsas. Obrigada!`)}`
-    : '';
+  const vence = r.lista.filter((m) => faltaDe(m) > 0 && m.vence).map((m) => m.vence).sort()[0];
+  const agora = cobrancas().find((x) => x.id === id)?.agora;
   abrirFolha(c.nome, `
     <dl class="linhas">
       <div><dt>WhatsApp</dt><dd>${link ? `<a class="link" href="${link}" target="_blank" rel="noopener">${esc(c.whats)}</a>` : '<span class="muted">não cadastrado</span>'}</dd></div>
       <div><dt>Já comprou</dt><dd>${brl(r.total)}</dd></div>
       <div><dt>Falta pagar</dt><dd class="${r.deve > 0 ? 'neg' : ''}">${brl(r.deve)}</dd></div>
+      ${r.deve > 0 ? `<div><dt>Combinado</dt><dd>${selo(vence)}</dd></div>` : ''}
       ${c.obs ? `<div><dt>Anotação</dt><dd style="font-weight:600;text-align:right;max-width:60%">${esc(c.obs)}</dd></div>` : ''}
     </dl>
-    <button class="btn cheio verde" data-acao="vender-cliente" data-id="${id}">Vender para ${esc(c.nome.split(' ')[0])}</button>
+    ${r.deve > 0 ? `<button class="btn cheio verde" data-acao="receber-cliente" data-id="${id}">Recebi um pagamento</button>
+      <a class="btn sec cheio" style="margin-top:10px" href="${linkCobranca(c.nome, c.whats, agora || r.deve)}" target="_blank" rel="noopener">Cobrar no WhatsApp</a>` : ''}
     <div class="botoes" style="margin-top:10px">
-      ${cobranca ? `<a class="btn sec" href="${cobranca}" target="_blank" rel="noopener">Cobrar no WhatsApp</a>` : r.deve > 0 ? `<button class="btn sec" data-acao="quitar" data-id="${id}">Recebi tudo</button>` : '<span></span>'}
+      <button class="btn claro" data-acao="vender-cliente" data-id="${id}">Vender</button>
       <button class="btn claro" data-acao="editar-cliente" data-id="${id}">Editar</button>
     </div>
-    ${cobranca ? `<button class="btn claro cheio" style="margin-top:10px" data-acao="quitar" data-id="${id}">Recebi tudo (${brl(r.deve)})</button>` : ''}
     <div class="secao"><h2>Compras</h2></div>
     ${r.lista.length ? `<div class="lista">${r.lista.map(itemMov).join('')}</div>` : '<div class="cartao vazio">Nenhuma compra ainda.</div>'}`);
-}
-
-function quitar(id) {
-  const lista = doCliente(id).lista.filter((m) => !m.pago);
-  if (!lista.length) return;
-  gravar(lista.map((m) => ({ col: 'movimentos', id: m.id, merge: true, dados: { pago: true } })), 'Tudo recebido');
 }
 
 function formCliente(id) {
@@ -843,6 +990,7 @@ function folhaAjustes() {
       <div><dt>Clientes</dt><dd>${Object.keys(D.clientes).length}</dd></div>
       <div><dt>Lançamentos</dt><dd>${Object.keys(D.movimentos).length}</dd></div>
     </dl>
+    <div id="ajuste-push">${ajustePush()}</div>
     <button class="btn claro cheio" data-acao="planilha">Baixar planilha (Excel)</button>
     ${modo === 'demo'
       ? '<button class="btn perigo cheio" style="margin-top:10px" data-acao="recomecar">Apagar tudo e voltar ao exemplo</button>'
@@ -851,12 +999,15 @@ function folhaAjustes() {
 }
 
 function planilha() {
-  const linhas = [['Data', 'Tipo', 'Bolsa', 'Quantidade', 'Custo cada', 'Preço cada', 'Total', 'Lucro', 'Cliente', 'Pago', 'Anotação']];
+  const linhas = [['Data', 'Tipo', 'Bolsa', 'Quantidade', 'Preço cada', 'Total', 'Comissão', 'Cliente', 'Já pagou', 'Falta', 'Formas de pagamento', 'Cobrar em', 'Anotação']];
   for (const m of movs()) {
+    const v = m.tipo === 'venda';
     linhas.push([
       new Date(m.data).toLocaleDateString('pt-BR'), ROTULO[m.tipo], m.nome, m.qtd,
-      emCampo(m.custo || 0), m.tipo === 'venda' ? emCampo(m.preco) : '', emCampo(valor(m)),
-      m.tipo === 'venda' ? emCampo(lucroDe(m)) : '', m.clienteNome || '', m.tipo === 'venda' ? (m.pago ? 'sim' : 'não') : '', m.obs || ''
+      v ? emCampo(m.preco) : '', v ? emCampo(totalDe(m)) : '', v ? emCampo(comissaoDe(m)) : '', m.clienteNome || '',
+      v ? emCampo(recebidoDe(m)) : '', v ? emCampo(faltaDe(m)) : '',
+      (m.pagamentos || []).map((x) => `${emCampo(x.valor)} ${x.forma || ''}`.trim()).join(' + '),
+      m.vence ? m.vence.split('-').reverse().join('/') : '', m.obs || ''
     ]);
   }
   const csv = '﻿' + linhas.map((l) => l.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(';')).join('\r\n');
@@ -874,8 +1025,8 @@ async function interpretar(pedido) {
   const corpo = {
     ...pedido,
     hoje: hoje(),
-    bolsas: bolsas().map((b) => ({ id: b.id, nome: b.nome, custo: b.custo, preco: b.preco, qtd: b.qtd })),
-    clientes: clientes().map((c) => ({ id: c.id, nome: c.nome }))
+    bolsas: bolsas().map((b) => ({ id: b.id, nome: b.nome, preco: b.preco, qtd: b.qtd })),
+    clientes: clientes().map((c) => ({ id: c.id, nome: c.nome, deve: doCliente(c.id).deve }))
   };
   if (modo === 'demo') return simular(corpo);
   if (!SERVIDOR_URL) throw new Error('A leitura por IA ainda não foi ligada.');
@@ -925,9 +1076,9 @@ async function simular(c) {
   return {
     observacao: 'Página de exemplo (modo demonstração, sem IA). Com o servidor ligado, a foto é lida de verdade.',
     itens: [
-      { tipo: 'entrada', bolsaId: null, bolsaNome: 'Bolsa de palha', qtd: 2, valor: 45, precoVenda: 110, clienteId: null, clienteNome: null, pago: true, data: ontem, texto: '2 bolsas palha 45 cada / vender 110', duvida: null },
-      b[0] && { tipo: 'venda', bolsaId: b[0].id, bolsaNome: b[0].nome, qtd: 1, valor: 150, precoVenda: null, clienteId: c.clientes[0]?.id || null, clienteNome: c.clientes[0]?.nome || 'Ana', pago: false, data: ontem, texto: `${b[0].nome.split(' ')[0].toLowerCase()} - ${(c.clientes[0]?.nome || 'Ana').split(' ')[0]} 150 (deve)`, duvida: null },
-      { tipo: 'venda', bolsaId: null, bolsaNome: 'Carteira rosa', qtd: 1, valor: 60, precoVenda: null, clienteId: null, clienteNome: 'Rosa', pago: true, data: hoje(), texto: 'carteira rosa 60 pg', duvida: 'Não achei essa carteira nas bolsas. Quanto você pagou nela?' },
+      { tipo: 'entrada', bolsaId: null, bolsaNome: 'Bolsa de palha', qtd: 2, valor: null, precoVenda: 110, clienteId: null, clienteNome: null, pago: true, data: ontem, texto: 'chegou 2 bolsas palha / vender 110', duvida: null },
+      b[0] && { tipo: 'venda', bolsaId: b[0].id, bolsaNome: b[0].nome, qtd: 1, valor: 150, precoVenda: null, clienteId: c.clientes[0]?.id || null, clienteNome: c.clientes[0]?.nome || 'Ana', pago: false, recebido: 50, forma: 'Pix', vence: isoDe(Date.now() + 7 * 864e5), data: ontem, texto: `${b[0].nome.split(' ')[0].toLowerCase()} - ${(c.clientes[0]?.nome || 'Ana').split(' ')[0]} 150, deu 50 pix`, duvida: null },
+      { tipo: 'venda', bolsaId: null, bolsaNome: 'Carteira rosa', qtd: 1, valor: 60, precoVenda: null, clienteId: null, clienteNome: 'Rosa', pago: true, data: hoje(), texto: 'carteira rosa 60 pg', duvida: 'Não achei essa carteira nas bolsas cadastradas.' },
       c.clientes[1] && { tipo: 'pagamento', bolsaId: null, bolsaNome: null, qtd: 1, valor: null, precoVenda: null, clienteId: c.clientes[1].id, clienteNome: c.clientes[1].nome, pago: true, data: hoje(), texto: `${c.clientes[1].nome.split(' ').pop()} pagou`, duvida: null }
     ].filter(Boolean)
   };
@@ -940,7 +1091,7 @@ function carregando(titulo, msg) {
 function falar() {
   const R = window.SpeechRecognition || window.webkitSpeechRecognition;
   abrirFolha('Fale o que aconteceu', `
-    <p class="muted">Ex.: "Vendi a bolsa caramelo pra Ana por 150, ela paga semana que vem"</p>
+    <p class="muted">Ex.: "Vendi a caramelo pra Ana por 350, ela deu 200 no Pix e paga o resto dia 10"</p>
     ${R ? `<button type="button" class="mic" id="mic" aria-label="Microfone">${I.mic}</button><p class="mic-estado" id="mic-estado">Pode falar…</p>` : ''}
     <textarea id="fala" class="fala" rows="3" placeholder="${R ? 'O que você falou aparece aqui' : 'Toque aqui e use o microfone do teclado'}"></textarea>
     <button class="btn cheio verde" id="entender">Pronto</button>`);
@@ -1033,8 +1184,8 @@ function conferir(resp, origem) {
       bolsaNome: b ? b.nome : (i.bolsaNome || ''),
       clienteId: c ? c.id : '',
       clienteNome: c ? c.nome : (i.clienteNome || ''),
-      valor: i.valor ?? (i.tipo === 'venda' && b ? b.preco : i.tipo === 'entrada' && b ? b.custo : null),
-      custoNovo: i.tipo === 'venda' && !b ? null : undefined,
+      valor: i.valor ?? (i.tipo === 'venda' && b ? b.preco : null),
+      recebido: i.recebido ?? null, forma: i.forma || '', vence: i.vence || '', proximo: i.proximo ?? null,
       data: i.data || hoje(),
       aberto: false
     };
@@ -1049,13 +1200,17 @@ function conferir(resp, origem) {
   const problema = (i) => {
     if (i.tipo === 'pagamento') {
       if (!i.clienteId) return 'Escolha quem pagou.';
-      if (!doCliente(i.clienteId).deve) return 'Essa cliente não está devendo nada.';
+      const deve = doCliente(i.clienteId).deve;
+      if (!deve) return 'Essa cliente não está devendo nada.';
+      if (i.valor > deve + 0.009) return `Ela deve só ${brl(deve)}.`;
       return '';
     }
     if (!i.bolsaId && !i.bolsaNome.trim()) return 'Falta dizer qual bolsa.';
-    if ((i.tipo === 'venda' || i.tipo === 'entrada') && !(i.valor >= 0 && i.valor !== null)) return i.tipo === 'venda' ? 'Falta o valor da venda.' : 'Falta quanto pagou.';
-    if (i.tipo === 'venda' && !i.bolsaId && !(i.custoNovo >= 0 && i.custoNovo !== null)) return 'Bolsa nova: diga quanto pagou nela.';
-    if (i.tipo === 'venda' && !i.pago && !i.clienteNome.trim()) return 'Fiado precisa do nome da cliente.';
+    if (i.tipo === 'venda') {
+      if (i.valor === null || !(i.valor >= 0)) return 'Falta o valor da venda.';
+      if (!i.pago && !i.clienteNome.trim()) return 'Quem vai pagar depois precisa ter nome.';
+      if (!i.pago && i.recebido >= cent(i.valor * i.qtd) && i.recebido > 0) return 'O que ela já deu paga tudo. Mude para "Pagou tudo".';
+    }
     return '';
   };
 
@@ -1064,10 +1219,10 @@ function conferir(resp, origem) {
     const nomeB = esc(b ? b.nome : i.bolsaNome || '?');
     const q = i.qtd > 1 ? `${i.qtd} ` : '';
     const quem = i.clienteNome ? ` para <b>${esc(i.clienteNome)}</b>` : '';
-    if (i.tipo === 'venda') return `Vendeu <b>${q}${nomeB}</b> por <b>${i.valor != null ? brl(i.valor) : '?'}</b>${quem}${i.pago ? '' : ' <span class="tag fiado">vai pagar depois</span>'}`;
-    if (i.tipo === 'entrada') return `Comprou <b>${q}${nomeB}</b> a <b>${i.valor != null ? brl(i.valor) : '?'}</b>${i.qtd > 1 ? ' cada' : ''}`;
+    if (i.tipo === 'venda') return `Vendeu <b>${q}${nomeB}</b> por <b>${i.valor != null ? brl(i.valor) : '?'}</b>${quem}${i.pago ? (i.forma ? ` · ${esc(i.forma)}` : '') : `${i.recebido ? `. Já deu <b>${brl(i.recebido)}</b>${i.forma ? ` (${esc(i.forma)})` : ''}` : ''} ${i.vence ? selo(i.vence) : '<span class="tag fiado">falta pagar</span>'}`}`;
+    if (i.tipo === 'entrada') return `Chegou <b>${q}${nomeB}</b>${i.precoVenda ? ` para vender por <b>${brl(i.precoVenda)}</b>` : ''}`;
     if (i.tipo === 'saida') return `Saiu sem venda: <b>${q}${nomeB}</b>`;
-    return `<b>${esc(i.clienteNome || '?')}</b> pagou ${i.valor != null ? '<b>' + brl(i.valor) + '</b>' : 'tudo que devia'}`;
+    return `<b>${esc(i.clienteNome || '?')}</b> pagou ${i.valor != null ? '<b>' + brl(i.valor) + '</b>' : 'tudo que devia'}${i.forma ? ` · ${esc(i.forma)}` : ''}${i.vence ? ' ' + selo(i.vence) : ''}`;
   };
 
   const cartao = (i, k) => {
@@ -1084,18 +1239,21 @@ function conferir(resp, origem) {
       ${origem === 'caderno' && i.texto ? `<p class="conf-texto">Escrito: “${esc(i.texto)}”</p>` : ''}
       <details ${i.aberto || erro ? 'open' : ''} data-aberto><summary>Corrigir</summary>
         <label class="campo"><span>O que foi</span><select data-campo="tipo">
-          ${[['venda', 'Venda'], ['entrada', 'Compra'], ['saida', 'Saída sem venda'], ['pagamento', 'Cliente pagou']].map(([v, t]) => `<option value="${v}" ${v === i.tipo ? 'selected' : ''}>${t}</option>`).join('')}
+          ${[['venda', 'Venda'], ['entrada', 'Chegou bolsa'], ['saida', 'Saída sem venda'], ['pagamento', 'Cliente pagou']].map(([v, t]) => `<option value="${v}" ${v === i.tipo ? 'selected' : ''}>${t}</option>`).join('')}
         </select></label>
         ${i.tipo !== 'pagamento' ? `
           <label class="campo"><span>Bolsa</span><select data-campo="bolsaId">${opcoesBolsa}</select></label>
           ${!i.bolsaId ? `<label class="campo"><span>Nome da bolsa nova</span><input data-campo="bolsaNome" value="${esc(i.bolsaNome)}"></label>` : ''}
           <label class="campo"><span>Quantas</span><input data-campo="qtd" inputmode="numeric" value="${i.qtd}"></label>` : ''}
-        ${i.tipo === 'venda' || i.tipo === 'entrada' || i.tipo === 'pagamento' ? `<label class="campo"><span>${i.tipo === 'venda' ? 'Vendeu por (cada)' : i.tipo === 'entrada' ? 'Pagou (cada)' : 'Quanto pagou (vazio = tudo)'}</span><div class="dinheiro"><input data-campo="valor" inputmode="decimal" value="${emCampo(i.valor)}"></div></label>` : ''}
-        ${i.tipo === 'venda' && !i.bolsaId ? `<label class="campo"><span>Quanto você pagou nela</span><div class="dinheiro"><input data-campo="custoNovo" inputmode="decimal" value="${emCampo(i.custoNovo)}"></div></label>` : ''}
+        ${i.tipo === 'venda' || i.tipo === 'pagamento' ? `<label class="campo"><span>${i.tipo === 'venda' ? 'Vendeu por (cada)' : 'Quanto pagou (vazio = tudo)'}</span><div class="dinheiro"><input data-campo="valor" inputmode="decimal" value="${emCampo(i.valor)}"></div></label>` : ''}
         ${i.tipo === 'entrada' && !i.bolsaId ? `<label class="campo"><span>Vai vender por</span><div class="dinheiro"><input data-campo="precoVenda" inputmode="decimal" value="${emCampo(i.precoVenda)}"></div></label>` : ''}
         ${i.tipo === 'venda' || i.tipo === 'pagamento' ? `<label class="campo"><span>Cliente</span><select data-campo="clienteId">${opcoesCliente}</select></label>
           ${!i.clienteId && i.tipo === 'venda' ? `<label class="campo"><span>Nome (cliente nova)</span><input data-campo="clienteNome" value="${esc(i.clienteNome)}"></label>` : ''}` : ''}
-        ${i.tipo === 'venda' ? `<label class="campo"><span>Pagamento</span><select data-campo="pago"><option value="1" ${i.pago ? 'selected' : ''}>Já pagou</option><option value="0" ${i.pago ? '' : 'selected'}>Vai pagar depois</option></select></label>` : ''}
+        ${i.tipo === 'venda' ? `<label class="campo"><span>Pagamento</span><select data-campo="pago"><option value="1" ${i.pago ? 'selected' : ''}>Pagou tudo</option><option value="0" ${i.pago ? '' : 'selected'}>Falta pagar</option></select></label>` : ''}
+        ${i.tipo === 'venda' && !i.pago ? `<label class="campo"><span>Quanto já deu (vazio = nada)</span><div class="dinheiro"><input data-campo="recebido" inputmode="decimal" value="${emCampo(i.recebido)}"></div></label>` : ''}
+        ${i.tipo === 'venda' || i.tipo === 'pagamento' ? `<label class="campo"><span>Como pagou</span><select data-campo="forma"><option value="">Não sei</option>${FORMAS.map((x) => `<option ${x === i.forma ? 'selected' : ''}>${x}</option>`).join('')}</select></label>` : ''}
+        ${(i.tipo === 'venda' && !i.pago) || (i.tipo === 'pagamento' && i.valor != null) ? `<label class="campo"><span>Que dia vai pagar o resto</span><input type="date" data-campo="vence" value="${i.vence}"></label>
+          <label class="campo"><span>Quanto vai dar nesse dia (vazio = tudo)</span><div class="dinheiro"><input data-campo="proximo" inputmode="decimal" value="${emCampo(i.proximo)}"></div></label>` : ''}
         <label class="campo"><span>Data</span><input type="date" data-campo="data" value="${i.data}" max="${hoje()}"></label>
       </details>
     </div>`;
@@ -1121,9 +1279,9 @@ function conferir(resp, origem) {
       const c = el.dataset.campo;
       if (c === 'on') i.on = el.checked;
       else if (c === 'qtd') i.qtd = Math.max(1, parseInt(el.value, 10) || 1);
-      else if (c === 'valor' || c === 'custoNovo' || c === 'precoVenda') { const n = num(el.value); i[c] = el.value.trim() === '' || Number.isNaN(n) ? null : n; }
+      else if (c === 'valor' || c === 'recebido' || c === 'proximo' || c === 'precoVenda') { const n = num(el.value); i[c] = el.value.trim() === '' || Number.isNaN(n) ? null : n; }
       else if (c === 'pago') i.pago = el.value === '1';
-      else if (c === 'bolsaId') { i.bolsaId = el.value; const b = D.bolsas[el.value]; if (b && i.valor == null) i.valor = i.tipo === 'entrada' ? b.custo : b.preco; }
+      else if (c === 'bolsaId') { i.bolsaId = el.value; const b = D.bolsas[el.value]; if (b && i.valor == null && i.tipo === 'venda') i.valor = b.preco; }
       else if (c === 'clienteId') { i.clienteId = el.value; i.clienteNome = D.clientes[el.value]?.nome || ''; }
       else i[c] = el.value;
       i.aberto = c !== 'on';
@@ -1142,14 +1300,14 @@ async function lancar(itens, btn) {
   const ops = [];
   const novasBolsas = {};
   const novasClientes = {};
-  const deveAinda = {}; // vendas fiado já quitadas nesta leva
+  const mudou = {}; // vendas que já receberam pagamento nesta leva
   const ordem = [...itens].sort((a, b) => a.data.localeCompare(b.data) || (a.tipo === 'entrada' ? -1 : 0) - (b.tipo === 'entrada' ? -1 : 0));
-  const idBolsa = (i, custo, preco) => {
+  const idBolsa = (i, preco) => {
     if (i.bolsaId) return i.bolsaId;
     const chave = semAcento(i.bolsaNome);
     if (!novasBolsas[chave]) {
       novasBolsas[chave] = novoId();
-      ops.push({ col: 'bolsas', id: novasBolsas[chave], dados: { nome: i.bolsaNome.trim(), custo: custo || 0, preco: preco || 0, qtd: 0, obs: '', mini: '', criada: Date.now() } });
+      ops.push({ col: 'bolsas', id: novasBolsas[chave], dados: { nome: i.bolsaNome.trim(), custo: 0, preco: preco || 0, qtd: 0, obs: '', mini: '', criada: Date.now() } });
     }
     return novasBolsas[chave];
   };
@@ -1167,45 +1325,96 @@ async function lancar(itens, btn) {
     return novasClientes[chave];
   };
   const nomeDe = (id, i) => D.bolsas[id]?.nome || i.bolsaNome.trim();
-  const custoDe = (id, i) => D.bolsas[id]?.custo ?? (i.tipo === 'venda' ? i.custoNovo : i.valor) ?? 0;
   for (const i of ordem) {
     const data = msDe(i.data);
     if (i.tipo === 'entrada') {
-      const id = idBolsa(i, i.valor, i.precoVenda);
-      ops.push({ col: 'movimentos', id: novoId(), dados: { tipo: 'entrada', bolsaId: id, nome: nomeDe(id, i), qtd: i.qtd, custo: i.valor, preco: 0, data, obs: 'Lançado pela ' + (i.texto ? 'leitura' : 'fala') } });
-      ops.push({ col: 'bolsas', id, merge: true, dados: { custo: i.valor, ...(i.precoVenda ? { preco: i.precoVenda } : {}) }, soma: { qtd: i.qtd } });
+      const id = idBolsa(i, i.precoVenda);
+      ops.push({ col: 'movimentos', id: novoId(), dados: { tipo: 'entrada', bolsaId: id, nome: nomeDe(id, i), qtd: i.qtd, custo: 0, preco: 0, data, obs: 'Lançado pela ' + (i.texto ? 'leitura' : 'fala') } });
+      ops.push({ col: 'bolsas', id, merge: true, dados: i.precoVenda ? { preco: i.precoVenda } : {}, soma: { qtd: i.qtd } });
     } else if (i.tipo === 'venda') {
       const nova = !i.bolsaId;
-      const id = idBolsa(i, i.custoNovo, i.valor);
-      if (nova) { // vendeu uma que não estava cadastrada: entra e sai, para o estoque e o lucro ficarem certos
-        ops.push({ col: 'movimentos', id: novoId(), dados: { tipo: 'entrada', bolsaId: id, nome: nomeDe(id, i), qtd: i.qtd, custo: i.custoNovo, preco: 0, data: data - 1, obs: 'Cadastrada na venda' } });
+      const id = idBolsa(i, i.valor);
+      if (nova) { // vendeu uma que não estava cadastrada: entra e sai, para o estoque ficar certo
+        ops.push({ col: 'movimentos', id: novoId(), dados: { tipo: 'entrada', bolsaId: id, nome: nomeDe(id, i), qtd: i.qtd, custo: 0, preco: 0, data: data - 1, obs: 'Cadastrada na venda' } });
         ops.push({ col: 'bolsas', id, soma: { qtd: i.qtd } });
       }
       const cid = idCliente(i);
       ops.push({ col: 'movimentos', id: novoId(), dados: {
-        tipo: 'venda', bolsaId: id, nome: nomeDe(id, i), qtd: i.qtd, custo: custoDe(id, i), preco: i.valor,
-        clienteId: cid, clienteNome: (D.clientes[cid]?.nome || i.clienteNome || '').trim(), pago: i.pago, data, obs: ''
+        tipo: 'venda', bolsaId: id, nome: nomeDe(id, i), qtd: i.qtd, custo: 0, preco: i.valor, comissao: COMISSAO,
+        clienteId: cid, clienteNome: (D.clientes[cid]?.nome || i.clienteNome || '').trim(), pago: i.pago, data, obs: '',
+        pagamentos: i.pago ? [{ valor: cent(i.valor * i.qtd), forma: i.forma, data }] : i.recebido ? [{ valor: i.recebido, forma: i.forma, data }] : [],
+        vence: i.pago ? '' : i.vence, proximo: i.pago ? null : i.proximo || null
       } });
       ops.push({ col: 'bolsas', id, soma: { qtd: -i.qtd } });
     } else if (i.tipo === 'saida') {
-      const id = idBolsa(i, 0, 0);
-      ops.push({ col: 'movimentos', id: novoId(), dados: { tipo: 'saida', bolsaId: id, nome: nomeDe(id, i), qtd: i.qtd, custo: custoDe(id, i), preco: 0, data, obs: i.texto || 'Saída' } });
+      const id = idBolsa(i, 0);
+      ops.push({ col: 'movimentos', id: novoId(), dados: { tipo: 'saida', bolsaId: id, nome: nomeDe(id, i), qtd: i.qtd, custo: 0, preco: 0, data, obs: i.texto || 'Saída' } });
       ops.push({ col: 'bolsas', id, soma: { qtd: -i.qtd } });
     } else if (i.tipo === 'pagamento') {
-      // quita as vendas fiado mais antigas até cobrir o valor (vazio = todas)
-      let falta = i.valor == null ? Infinity : i.valor;
-      const fi = doCliente(i.clienteId).lista.filter((m) => !m.pago && !deveAinda[m.id]).sort((a, b) => a.data - b.data);
-      for (const m of fi) {
-        if (falta <= 0.009) break;
-        ops.push({ col: 'movimentos', id: m.id, merge: true, dados: { pago: true } });
-        deveAinda[m.id] = true;
-        falta -= m.preco * m.qtd;
-      }
+      const abertas = doCliente(i.clienteId).lista.map((m) => ({ ...m, ...mudou[m.id] }));
+      const mud = receber(abertas, i.valor, i.forma, data, i.vence ? { vence: i.vence, proximo: i.proximo } : {});
+      for (const x of mud) mudou[x.id] = { ...mudou[x.id], ...x.dados };
+      ops.push(...opsDe(mud));
     }
   }
   if (!ops.length) return toast('Nada para lançar.', true);
   const n = itens.length;
   await gravar(ops, n === 1 ? 'Lançado!' : `${n} lançamentos feitos`, btn);
+}
+
+/* ---------------- lembrete no celular (notificação) ---------------- */
+// O servidor confere todo dia de manhã quem combinou pagar e manda o aviso para os aparelhos ligados aqui.
+const temPush = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+const iphone = /iPhone|iPad|iPod/.test(navigator.userAgent);
+let pushLigado = false;
+let pushChave = ''; // só vem se o servidor tiver os lembretes ligados
+
+function avisoPush() {
+  if (!pushChave || pushLigado) return '';
+  if (temPush && Notification.permission !== 'denied') return `<button class="atalho ligar-push" data-acao="ligar-push">${I.sino}<span>Ligar lembretes de cobrança</span></button>`;
+  if (iphone && !navigator.standalone) return '<p class="muted pequeno">Para receber lembretes de cobrança: toque em Compartilhar, "Adicionar à Tela de Início", e abra o portal pelo ícone.</p>';
+  return '';
+}
+function ajustePush() {
+  if (!pushChave) return '';
+  if (pushLigado) return '<button class="btn claro cheio" style="margin-bottom:10px" data-acao="testar-push">Testar o lembrete neste celular</button>';
+  return temPush && Notification.permission === 'denied' ? '<p class="muted pequeno">Os lembretes estão bloqueados. Libere as notificações do portal nos ajustes do celular.</p>' : avisoPush();
+}
+async function servidor(caminho, corpo) {
+  const r = await fetch(SERVIDOR_URL.replace(/\/+$/, '') + caminho, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Codigo': codigo }, body: JSON.stringify(corpo || {})
+  }).catch(() => null);
+  const d = await r?.json().catch(() => ({}));
+  if (!r?.ok) throw new Error(d?.erro || 'Sem internet. Tente de novo.');
+  return d;
+}
+async function assinar() {
+  const reg = await navigator.serviceWorker.register('sw.js');
+  await navigator.serviceWorker.ready;
+  let sub = await reg.pushManager.getSubscription();
+  if (!sub) {
+    const b = atob(pushChave.replace(/-/g, '+').replace(/_/g, '/'));
+    sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: Uint8Array.from(b, (x) => x.charCodeAt(0)) });
+  }
+  await servidor('/lembrete/ligar', sub.toJSON());
+  pushLigado = true;
+  if ($('#aviso-push')) $('#aviso-push').innerHTML = avisoPush();
+  return sub;
+}
+async function ligarPush() {
+  try {
+    if ((await Notification.requestPermission()) !== 'granted') return toast('Para lembrar você, o celular precisa deixar. Toque em Permitir.', true);
+    await assinar();
+    fecharFolha();
+    toast('Pronto! Vou lembrar você de cobrar.');
+  } catch (e) {
+    console.error(e);
+    toast('Não consegui ligar o lembrete: ' + e.message, true);
+  }
+}
+async function testarPush() {
+  try { await servidor('/lembrete/teste', (await assinar()).toJSON()); toast('Mandei um aviso. Ele aparece em alguns segundos.'); }
+  catch (e) { toast(e.message, true); }
 }
 
 /* ---------------- fotos ---------------- */
@@ -1279,12 +1488,15 @@ document.addEventListener('click', (ev) => {
     entrada: () => formEntrada(id),
     saida: () => formSaida(id),
     compartilhar: () => compartilhar(id),
-    pago: () => gravar([{ col: 'movimentos', id, merge: true, dados: { pago: !D.movimentos[id].pago } }], D.movimentos[id].pago ? 'Marcado como não pago' : 'Pagamento recebido'),
+    receber: () => { const m = D.movimentos[id]; formReceber([m], m.clienteNome || 'Cliente'); },
+    'receber-cliente': () => formReceber(doCliente(id).lista, D.clientes[id].nome),
+    'corrigir-pag': () => formPagamento(id),
+    'ligar-push': ligarPush,
+    'testar-push': testarPush,
     'apagar-mov': () => apagarMov(id),
     'nova-cliente': () => formCliente(),
     'editar-cliente': () => formCliente(id),
     'apagar-cliente': () => apagarCliente(id),
-    quitar: () => quitar(id),
     planilha,
     recomecar: () => confirm('Apagar tudo deste navegador e voltar aos dados de exemplo?') && api.recomecar(),
     'ver-esgotadas': () => { UI.filtroBolsas = 'esg'; },
@@ -1324,6 +1536,13 @@ window.addEventListener('hashchange', () => { fecharFolha(); render(); window.sc
     await api.carregar();
     D = api.cache;
     render();
+    if (modo !== 'demo' && SERVIDOR_URL) {
+      servidor('/lembrete/chave').then(async ({ chave }) => {
+        pushChave = chave;
+        if (temPush && Notification.permission === 'granted') await assinar();
+        if ($('#aviso-push')) $('#aviso-push').innerHTML = avisoPush();
+      }).catch((e) => console.warn('lembrete', e.message));
+    }
   } catch (e) {
     console.error(e);
     $('#app').innerHTML = `<div class="carregando">Não consegui carregar os dados. Confira a internet e abra de novo.<br><small>${esc(e.message)}</small></div>`;

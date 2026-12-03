@@ -21,6 +21,7 @@ npx wrangler deploy
 npx wrangler secret put ANTHROPIC_API_KEY   # colar a chave do passo 1
 npx wrangler secret put CODIGO              # o CODIGO do arquivo ../.segredos
 npx wrangler secret put GASTO_CODIGO        # o GASTO do arquivo ../.segredos
+npx wrangler secret put VAPID_JWK           # o VAPID_JWK do arquivo ../.segredos (assina os lembretes)
 ```
 O endereço que o deploy mostra (`https://minhas-bolsas.SEUNOME.workers.dev`) vai em `SERVIDOR_URL` no `assets/config.js`.
 
